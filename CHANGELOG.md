@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0
+
+### Fixed
+
+- `remote_job` with the `slurm` backend now works against a real `sbatch`.
+  `sbatch --parsable` prints the job id without a trailing newline, so the saved
+  record made `read` return 1 under `set -e` and every `status` and `cancel`
+  call failed with an empty error. The record is now written with a newline, and
+  reading it tolerates records that were saved before this fix.
+- Truncated previews and sync logs no longer consume the 64 streaming output
+  slots. They are saved under `remote-output-cache/spill/`, which keeps the
+  newest 32 files. Before, 64 truncated previews within the seven-day retention
+  window left oversized stdout and stderr uncached for the rest of the week.
+
+### Changed
+
+- The README notes that a command can read the wrapper's nonce from its own
+  arguments and forge a cwd or cancellation marker, so those notes describe your
+  own commands rather than a boundary against the remote host.
+
 ## 0.3.0
 
 ### Added

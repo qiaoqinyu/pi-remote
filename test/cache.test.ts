@@ -4,13 +4,15 @@ import {
   existsSync,
   mkdtempSync,
   openSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CacheFile, pruneCache } from "../src/cache.ts";
+import { CacheFile, pruneCache, SPILL_KEEP, spillFile } from "../src/cache.ts";
 
 test("pruneCache reclaims old crash orphans but preserves fresh slots and live cache files", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-cache-prune-test-"));
@@ -29,6 +31,39 @@ test("pruneCache reclaims old crash orphans but preserves fresh slots and live c
     assert.equal(existsSync(orphan), false);
     assert.equal(existsSync(fresh), true);
     assert.ok(cache.path && existsSync(cache.path));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spill files use their own bounded directory and never take a streaming slot", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-spill-test-"));
+  try {
+    // `spill()` runs for every truncated preview; 64 of them must not exhaust the
+    // 64 streaming slots, which would drop oversized output for the next week.
+    for (let i = 0; i < 80; i++) {
+      const path = spillFile(`preview ${i}`, dir);
+      assert.match(readFileSync(path, "utf8"), /^preview 79$|^preview \d+$/);
+    }
+    const streaming = new CacheFile(dir);
+    assert.equal(streaming.limited, false);
+    assert.ok(streaming.path && existsSync(streaming.path));
+    streaming.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spill keeps only the newest files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-spill-prune-"));
+  try {
+    const paths = Array.from({ length: SPILL_KEEP + 5 }, (_, i) =>
+      spillFile(`payload ${i}`, dir),
+    );
+    const kept = readdirSync(join(dir, "spill"));
+    assert.equal(kept.length, SPILL_KEEP);
+    assert.equal(existsSync(paths[0]), false);
+    assert.equal(existsSync(paths.at(-1)!), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

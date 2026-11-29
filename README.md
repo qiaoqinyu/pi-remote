@@ -37,7 +37,7 @@ Slurm uses the submitted script's resource directives. Job stdout/stderr go to p
 
 Job status uses one SSH invocation per batch, with different hosts queried in parallel and the jobs of one host split into batches that stay well inside the command size limit. An unreachable host does not delay other hosts. Corrupt local records produce warnings instead of blocking the whole list. Local records are never deleted on their own. A record is marked `(finished)` only when a successful query reported a terminal state, and `remote_job(action="forget", finished=true)` removes exactly those records. A preempted job may be requeued, and an unreadable state is never terminal, so neither loses its record. Cleanup happens when you ask for it, because listing is the only time a state is observed.
 
-Large command output uses `remote-output-cache/` in the Pi agent directory. There are 64 shared slots of 16 MiB each (1 GiB total); stdout and stderr may each occupy one slot. Once full, previews still work, but the full stream is not saved. Entries older than seven days and orphan slots older than one hour are pruned. Remote logs and project files are never pruned.
+Large command output uses `remote-output-cache/` in the Pi agent directory. There are 64 shared slots of 16 MiB each (1 GiB total); stdout and stderr may each occupy one slot. Once full, previews still work, but the full stream is not saved. Entries older than seven days and orphan slots older than one hour are pruned. Truncated previews and sync logs are saved separately under `remote-output-cache/spill/`, which keeps the newest 32 files, so a long run of truncated previews cannot take the slots that oversized output needs. Remote logs and project files are never pruned.
 
 ## Limits
 
@@ -48,6 +48,7 @@ Large command output uses `remote-output-cache/` in the Pi agent directory. Ther
 - A command's own `trap ... EXIT` overrides the wrapper's cwd-reporting trap; the final cwd is then unavailable, even though the exit code is reported normally.
 - If the requested cwd cannot be entered, the command does not run and the tool reports that the directory was unavailable. The exit code is 97, the same as a command that chooses 97 itself: check the reported reason, not the number.
 - The base64-encoded command travels in remote process arguments and can be visible to other users through `ps`, especially on shared login nodes. Do not put secrets in commands.
+- The same arguments carry the nonce that marks the wrapper's own stderr lines, so a command can read it and forge a final working directory or a cancellation acknowledgement. Treat the remembered cwd and the "remote cancellation acknowledged" note as hints about your own commands, not as a boundary against the remote host.
 - Processes that deliberately leave the supervisor's process group are outside the cancellation guarantee.
 
 ## Development

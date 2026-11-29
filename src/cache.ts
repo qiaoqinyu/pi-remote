@@ -3,6 +3,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  writeFileSync,
   writeSync,
   statSync,
   unlinkSync,
@@ -15,6 +16,11 @@ import { join } from "node:path";
 const root = () => join(getAgentDir(), "remote-output-cache");
 const slots = 64;
 const limit = 16 * 1024 * 1024;
+/** Preview spills are read once; keeping many only wastes space. */
+export const SPILL_KEEP = 32;
+const SPILL_LIMIT = limit;
+/** Ties on the millisecond clock would make the sort order random within one burst. */
+let spillSequence = 0;
 // Unique output names never get reused. An exclusive hard link reserves one slot
 // across Pi processes; both names point at the same bytes.
 export function pruneCache(dir = root()) {
@@ -88,5 +94,46 @@ export class CacheFile {
   }
   close() {
     if (this.fd !== undefined) closeSync(this.fd);
+  }
+}
+
+/**
+ * Store one preview for the model to read after the tool result was truncated.
+ *
+ * These are convenience copies, so they get their own bounded directory instead of
+ * the streaming slots: a long run of truncated previews must not take the slots that
+ * oversized stdout and stderr need.
+ */
+export function spillFile(text: string, dir = root()): string {
+  const store = join(dir, "spill");
+  mkdirSync(store, { recursive: true, mode: 0o700 });
+  const path = join(
+    store,
+    `${Date.now()}-${String(spillSequence++).padStart(6, "0")}-${randomUUID()}.log`,
+  );
+  const bytes = Buffer.from(text);
+  const body =
+    bytes.length > SPILL_LIMIT
+      ? Buffer.concat([
+          bytes.subarray(0, SPILL_LIMIT),
+          Buffer.from("\n[truncated]\n"),
+        ])
+      : bytes;
+  writeFileSync(path, body, { mode: 0o600, flag: "wx" });
+  pruneSpill(store);
+  return path;
+}
+
+/** Keep the newest spills. The timestamp prefix sorts the names in the order they were written. */
+function pruneSpill(store: string): void {
+  const names = readdirSync(store)
+    .filter((name) => /^\d+-\d{6}-[a-f0-9-]{36}\.log$/.test(name))
+    .sort();
+  for (const name of names.slice(0, Math.max(0, names.length - SPILL_KEEP))) {
+    try {
+      unlinkSync(join(store, name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
 }

@@ -136,3 +136,63 @@ test("only confirmed terminal states count as finished", () => {
   ])
     assert.equal(isTerminalState(state), false, state);
 });
+
+test("slurm submit stores a newline-terminated record that status can read", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-slurm-submit-"));
+  const jobDir = join(
+    dir,
+    ".local",
+    "state",
+    "pi-remote",
+    "jobs",
+    SLURM_JOB.id,
+  );
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  // A real `sbatch --parsable` prints the job id without a trailing newline.
+  for (const [name, body] of [
+    ["sbatch", 'printf "12345;clusterA"'],
+    ["squeue", 'printf "%s" "$*" >"$HOME/squeue.args"\nexit 1'],
+    ["sacct", 'printf "%s" "$*" >"$HOME/sacct.args"\nprintf "COMPLETED\\n"'],
+    ["scancel", 'printf "%s" "$*" >"$HOME/scancel.args"'],
+  ] as const)
+    writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o700 });
+  const env = { ...process.env, HOME: dir, PATH: `${bin}:${process.env.PATH}` };
+  const run = (action: "submit" | "status" | "cancel") =>
+    execFileSync("bash", ["-c", jobCommand(SLURM_JOB, action, "job.sh")], {
+      env,
+      encoding: "utf8",
+    }).trim();
+  try {
+    assert.equal(run("submit"), "12345;clusterA");
+    // The record must stay readable under `set -e`: `read` fails on a final line without a newline.
+    assert.match(readFileSync(join(jobDir, "slurm"), "utf8"), /\n$/);
+    assert.equal(run("status"), "12345 COMPLETED");
+    assert.equal(run("cancel"), "cancel requested: 12345");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a slurm record written without a trailing newline still works", () => {
+  // Records from before the writer fix, and hand-edited ones, may lack the newline.
+  const dir = mkdtempSync(join(tmpdir(), "pi-slurm-legacy-"));
+  const jobDir = join(
+    dir,
+    ".local",
+    "state",
+    "pi-remote",
+    "jobs",
+    SLURM_JOB.id,
+  );
+  try {
+    mkdirSync(jobDir, { recursive: true });
+    writeFileSync(join(jobDir, "slurm"), "12345;clusterA");
+    withSlurmStubs(dir, (run) => {
+      assert.equal(run("status"), "12345 COMPLETED");
+      assert.equal(run("cancel"), "cancel requested: 12345");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

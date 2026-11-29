@@ -52,10 +52,12 @@ export function jobCommand(job: Job, action: Action | "submit", input = "") {
         `nohup python3 -c ${shQuote(worker)} "$d" ${shQuote(input)} </dev/null >"$d/output.log" 2>&1 &\nprintf '%s\\n' "$!" >"$d/worker"`
       );
     }
+    // `sbatch --parsable` prints the id without a trailing newline. Capture it, then
+    // write the record with one, so `read` in status and cancel sees a complete line.
     return (
       pre +
       setup +
-      `sbatch --parsable --output="$d/output.log" --error="$d/error.log" -- ${shQuote(input)} >"$d/slurm"; cat "$d/slurm"`
+      `id=$(sbatch --parsable --output="$d/output.log" --error="$d/error.log" -- ${shQuote(input)})\nprintf '%s\\n' "$id" >"$d/slurm"\nprintf '%s\\n' "$id"`
     );
   }
   if (action === "logs") {
@@ -69,7 +71,9 @@ export function jobCommand(job: Job, action: Action | "submit", input = "") {
   if (job.backend === "slurm") {
     // Positional parameters, not an array: `"${opts[@]}"` on an empty array is an
     // unbound-variable error under `set -u` in bash before 4.4 (RHEL/CentOS 7).
-    const id = `IFS=';' read -r jid cluster <"$d/slurm"; [[ $jid =~ ^[0-9]+$ ]]; set --; if [[ -n $cluster ]]; then set -- -M "$cluster"; fi\n`;
+    // `|| true`: read returns 1 for a final line without a newline, which older records
+    // still have, and `set -e` would abort before reporting anything useful.
+    const id = `IFS=';' read -r jid cluster <"$d/slurm" || true\n[[ \${jid:-} =~ ^[0-9]+$ ]] || { echo "pi-remote: no slurm job id in $d/slurm" >&2; exit 1; }\nset --; if [[ -n \${cluster:-} ]]; then set -- -M "$cluster"; fi\n`;
     return (
       pre +
       id +

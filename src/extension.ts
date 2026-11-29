@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { CacheFile, pruneCache } from "./cache.ts";
+import { pruneCache, spillFile } from "./cache.ts";
 import { registerJobs } from "./jobs.ts";
 import {
   checkAlias,
@@ -32,12 +32,10 @@ const STATUS_REFRESH_MS = 60_000;
 const PREVIEW_INTERVAL_MS = 100;
 
 function spill(text: string): string {
-  const cache = new CacheFile();
   try {
-    cache.write(Buffer.from(text));
-    return cache.path ?? "not cached (quota reached)";
-  } finally {
-    cache.close();
+    return spillFile(text);
+  } catch (error) {
+    return `not cached (${error instanceof Error ? error.message : String(error)})`;
   }
 }
 
