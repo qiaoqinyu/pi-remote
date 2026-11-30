@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The extension test no longer fails on macOS when the default temporary
+  directory makes an ssh control socket path longer than the 90-byte limit.
+- `package.json` declares the host packages as optional peers and `.npmrc` sets
+  `legacy-peer-deps`, so `npm install` no longer downloads registry copies of
+  `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai` or `typebox`. A
+  typecheck therefore always uses the build the running Pi provides.
+
 ## 0.5.0
 
 ### Added

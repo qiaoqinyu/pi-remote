@@ -30,7 +30,9 @@ interface Command {
 type Entry = { type: string; customType: string; data: unknown };
 
 function setup() {
-  const dir = mkdtempSync(join(tmpdir(), "pi-remote-test-"));
+  // Short prefix on purpose: ssh control sockets live under this directory and macOS
+  // caps a socket path at MAX_SOCKET_BYTES (90). The default tmpdir already spends ~50.
+  const dir = mkdtempSync(join(tmpdir(), "prt-"));
   const tools = new Map<string, Tool>();
   const commands = new Map<string, Command>();
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
