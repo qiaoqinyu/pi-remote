@@ -3,3 +3,5 @@ node_modules/
 # The lockfile records peer-dependency paths inside the local Pi install, so it
 # is machine-specific and cannot be reproduced on another checkout.
 package-lock.json
+# Host packages fetched from the registry when no Pi install exists (CI).
+.host-deps/

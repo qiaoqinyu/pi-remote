@@ -13,8 +13,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      # No Pi install exists on the runner, so the host packages resolve from the
-      # registry and test/link-deps.mjs skips linking.
+      # The host packages are optional peers, so npm does not install them. With no Pi
+      # install on the runner, test/link-deps.mjs fetches them from the registry into
+      # .host-deps and links them, which is what both typecheck and the tests compile
+      # against here.
       - run: npm install --no-audit --no-fund
       - run: npm run format:check
       - run: npm run typecheck
