@@ -265,6 +265,27 @@ test("remote_sync reports its configured timeout and resume behavior", async () 
       result.content[0].text,
       /timed out after 0\.05s; partial files kept, retry to resume/,
     );
+
+    // A dry run copies nothing, so there is nothing to resume.
+    const dry = await remoteSync.execute(
+      "id",
+      {
+        host: "h1",
+        direction: "push",
+        local: "source",
+        remote: "/tmp/dest",
+        timeout: 0.05,
+        dry_run: true,
+      },
+      undefined,
+      undefined,
+      t.ctx,
+    );
+    assert.match(
+      dry.content[0].text,
+      /dry run timed out after 0\.05s; nothing was copied/,
+    );
+    assert.doesNotMatch(dry.content[0].text, /partial files kept/);
   } finally {
     process.env.PATH = oldPath;
     t.cleanup();
@@ -1013,15 +1034,20 @@ if [[ $1 == -G ]]; then
   printf 'user root\\nhostname 10.0.0.27\\nport 2222\\nproxyjump jump\\nidentityfile ~/.ssh/id_ed25519\\n'
   exit 0
 fi
-for arg in "$@"; do
-  if [[ $arg == root@10.0.0.27 ]]; then
+last="\${!#}"
+while (($#)); do
+  if [[ $1 == root@10.0.0.27 ]]; then
     case $(cat ${JSON.stringify(hop)} 2>/dev/null) in
       hostkey) echo 'Host key verification failed.' >&2; exit 255 ;;
       denied) echo 'root@10.0.0.27: Permission denied (publickey).' >&2; exit 255 ;;
+      banner) echo 'Warning: Permanently added the host key to the list of known hosts.' >&2 ;;
     esac
+    shift
+    exec sh -c "$*"
   fi
+  shift
 done
-exec sh -c "\${!#}"
+exec sh -c "$last"
 `,
     { mode: 0o700 },
   );
@@ -1073,6 +1099,8 @@ echo 'Number of files: 1'`,
     });
     const id = UUID.exec(submitted)![0];
     assert.match(submitted, /destination free: [\d.]+ [KMGT]iB/);
+    // `timeout` is not on a plain macOS, which must not make the size unknown.
+    assert.match(submitted, /source size: [\d.]+ [KMGT]iB/);
     assert.match(await job({ action: "wait", id }), /^completed 0 /);
 
     const args = readFileSync(join(world.host.home, "rsync.args"), "utf8")
@@ -1204,6 +1232,35 @@ test("transfer says at once when the source host has no key to log in with", asy
     await assert.rejects(
       job(params),
       /h1 has no private key[\s\S]*ssh-keygen[\s\S]*authorized_keys of root/,
+    );
+  } finally {
+    t.cleanup();
+    world.host.cleanup();
+  }
+});
+
+test("a banner on stderr does not break the free-space reading after a failed transfer", async () => {
+  const world = transferWorld(
+    "echo 'rsync: [sender] read errors mapping a.bin' >&2\nexit 23",
+  );
+  const t = setup();
+  try {
+    const job = jobTool(t, world.host);
+    world.setHop("banner");
+    const submitted = await job({
+      action: "transfer",
+      host: "h1",
+      to: "h2",
+      source: world.source,
+      dest: world.dest,
+    });
+    const id = UUID.exec(submitted)![0];
+    assert.match(await job({ action: "wait", id }), /^failed 23 /);
+    const logs = await job({ action: "logs", id });
+    assert.doesNotMatch(logs, /syntax error|operand expected/);
+    assert.match(
+      logs,
+      /\[transfer\] destination answers now; free space there: \d+ MiB/,
     );
   } finally {
     t.cleanup();

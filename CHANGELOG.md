@@ -28,6 +28,20 @@
 
 ### Fixed
 
+- A failed transfer no longer loses its own diagnosis. The free-space check after
+  the failure put ssh's stderr into the same value as the number of kilobytes, so
+  the arithmetic failed under `set -u` and the job reported that error instead of
+  the rsync exit code. A banner from ssh is now ignored, and the log says the free
+  space could not be read when the value is not a number.
+- A transfer reports the source size on a machine without a `timeout` command,
+  which includes a plain macOS. The scan is bounded by a background watchdog
+  instead, and still stops after 20 seconds.
+- `logs` no longer returns fewer lines than requested without saying why. An answer
+  stopped by the 40 000-character limit ends with `; cut at the size budget after
+<n> lines`.
+- `remote_sync` with `dry_run` that is aborted or times out says nothing was copied,
+  instead of offering to resume partial files from a copy that never ran.
+
 - `remote_sync` works on macOS after `brew install rsync`. It called `rsync` by
   name, and `/usr/bin` usually comes before `/opt/homebrew/bin` in `PATH`, so it
   ran the system openrsync, which rejects `-s`. It now searches `PATH` and the
@@ -39,6 +53,14 @@
   worker with `ps`.
 
 ### Changed
+
+- `list` marks each job with `created=<time>` and `# <note>` after its state. The
+  state and the `(finished)` marker keep their position, so an existing reader
+  still finds both.
+- `wait`, and the note `wait` appends while a job still runs, decide "this will not
+  change again" with `isFinishedState`, which reads the terminal set
+  `isTerminalState` already owned. Before, the wait loop carried a second list of
+  states of its own.
 
 - `process` job status carries the run time and the start or end time. The first
   words are unchanged (`running`, `completed 0`, `failed 7`), and jobs submitted

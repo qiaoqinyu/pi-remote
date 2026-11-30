@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { isTerminalState, jobCommand } from "../src/jobs.ts";
+import { isFinishedState, isTerminalState, jobCommand } from "../src/jobs.ts";
 
 test("detached task records exit code and limits the log query", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-job-test-"));
@@ -458,7 +458,68 @@ test("slurm wait returns a finished job at once and honours a short timeout", ()
     started = Date.now();
     assert.equal(wait(2), "22222 RUNNING");
     assert.ok(Date.now() - started < 7_000, "wait overran a 2 s timeout");
+
+    // Every terminal state, not a second list written for the loop.
+    for (const state of [
+      "FAILED",
+      "TIMEOUT",
+      "OUT_OF_MEMORY",
+      "CANCELLED by 1234",
+      "NODE_FAIL",
+    ]) {
+      writeFileSync(join(jobDir, "slurm"), "12345\n");
+      writeFileSync(
+        join(bin, "sacct"),
+        `#!/bin/bash\necho ${JSON.stringify(state)}\n`,
+      );
+      started = Date.now();
+      assert.equal(wait(60), `12345 ${state}`);
+      assert.ok(Date.now() - started < 5_000, `wait did not stop on ${state}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("logs reports when the size budget, not the line count, ended the answer", async () => {
+  const t = processJob(
+    'for i in $(seq 2000); do printf "%0.sx" $(seq 80); echo " line-$i"; done',
+  );
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 60 });
+    const answer = t.run("logs", { lines: 2000 });
+    const lines = body(answer);
+    assert.ok(
+      lines.length < 2000,
+      "expected the size budget to cut the answer",
+    );
+    assert.match(answer, /; cut at the size budget after \d+ lines\]$/);
+    // A request that the budget can satisfy says nothing about a cut.
+    assert.doesNotMatch(t.run("logs", { lines: 5 }), /cut at the size budget/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a wait ends for every state that will not change again, and only those", () => {
+  for (const state of [
+    "completed 0",
+    "failed 7",
+    "cancelled 0",
+    "12345 COMPLETED",
+    "12345 CANCELLED by 1234",
+    "12345 TIMEOUT",
+    "unknown",
+    "unknown: Status request failed (255)",
+  ])
+    assert.equal(isFinishedState(state), true, state);
+  for (const state of [
+    "running elapsed=3s started=2026-01-01T00:00:00Z",
+    "12345 RUNNING",
+    "12345 PENDING",
+    "12345 PREEMPTED",
+    "",
+  ])
+    assert.equal(isFinishedState(state), false, state);
 });

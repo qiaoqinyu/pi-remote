@@ -379,11 +379,15 @@ export function registerRemote(
           ? params.dry_run
             ? "dry run; nothing was copied"
             : "ok"
-          : output.aborted
-            ? "aborted; partial files kept, retry to resume"
-            : output.timedOut
-              ? `timed out after ${timeout}s; partial files kept, retry to resume`
-              : `exit ${output.code ?? "unknown"}`;
+          : params.dry_run
+            ? output.aborted
+              ? "dry run stopped; nothing was copied"
+              : `dry run timed out after ${timeout}s; nothing was copied`
+            : output.aborted
+              ? "aborted; partial files kept, retry to resume"
+              : output.timedOut
+                ? `timed out after ${timeout}s; partial files kept, retry to resume`
+                : `exit ${output.code ?? "unknown"}`;
       return {
         content: [
           {
