@@ -4,6 +4,20 @@
 
 ### Fixed
 
+- `remote_sync` reported a filled 4 MB output buffer as a timeout on a dry run
+  and as `exit unknown` otherwise. The status now names the buffer and says
+  whether anything may have been copied.
+- `remote_job(action="logs")` with a `pattern` read the whole log. It now walks
+  back from the end one 8 MiB window at a time and stops when it has the newest
+  matching lines; a pattern that matches nothing searches at most 64 MiB and
+  says so.
+- `remote_sync` treats rsync exit 24 (source files vanished while the copy ran)
+  as a completed copy with a note, not as a failure. It is normal on live
+  directories such as logs or caches.
+- Registering a job whose local record exists but failed validation replaces
+  that record and keeps a copy, instead of failing with a bare `EEXIST`.
+- A remembered remote working directory of `/` produced `//path` in the rsync
+  spec.
 - The extension test no longer fails on macOS when the default temporary
   directory makes an ssh control socket path longer than the 90-byte limit.
 - `package.json` declares the host packages as optional peers and `.npmrc` sets
