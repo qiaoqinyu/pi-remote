@@ -8,7 +8,7 @@ Gives the model SSH command, file-sync, and durable-job tools for hosts in `~/.s
 pi install git:github.com/qiaoqinyu/pi-remote
 ```
 
-The local machine needs `ssh` and, for `remote_sync`, `rsync` 3.1 or newer (macOS ships 2.6.9; `brew install rsync`). Each remote host needs `bash` and `python3` 3.8 or newer.
+The local machine needs `ssh` and, for `remote_sync`, `rsync` 3.0 or newer. macOS ships openrsync, which reports 2.6.9: run `brew install rsync`. `remote_sync` searches `PATH` and then `/opt/homebrew/bin` and `/usr/local/bin` for the first rsync that is new enough, so the Homebrew binary is used even when `/usr/bin` comes first in `PATH`. Each remote host needs `bash` and `python3` 3.8 or newer. A `transfer` also needs `rsync` on both remote hosts: 3.1 or newer on the source host, 3.0 or newer on the destination.
 
 ## Tools
 
@@ -16,8 +16,11 @@ The local machine needs `ssh` and, for `remote_sync`, `rsync` 3.1 or newer (macO
 - Both stdout and stderr stream to the tool preview. The final result keeps at most 2000 lines or 50 KB; oversized streams are spooled to private local cache files. UTF-8 output split across network chunks is decoded without replacement characters at chunk boundaries.
 - On timeout (default 120 s) or Esc, a remote Python 3.8+ supervisor sends TERM then KILL to the command's process group. If SSH cannot deliver the acknowledgement, the result says the remote state is unknown; the supervisor also enforces its own deadline. A host without `python3` exits with code 96 and an explicit prerequisite error rather than `ssh failed`.
 - If the main command exits but a background child keeps stdout or stderr open, the supervisor reports that condition after a short grace period instead of waiting for the deadline. Redirect detached processes or use `remote_job`.
-- `remote_sync(host, direction, local, remote, exclude?, timeout?)` runs `rsync -az --partial --stats` over the same connection. It never deletes files. A relative remote path resolves against the remembered directory. The default timeout is 600 s and can be changed per call. Timeout and cancellation messages explain that partial files are kept and retrying resumes the transfer.
-- `remote_job` submits long work with an explicit `slurm` or `process` backend. Use the returned UUID for `status`, `logs`, or `cancel`. `forget` removes only local registration metadata; it does not cancel remote work. `forget` with `finished: true` removes every record the remote side confirmed is over, and keeps the rest.
+- `remote_sync(host, direction, local, remote, exclude?, mode?, dry_run?, timeout?)` runs `rsync -az --stats` over the same connection. It never deletes files. A relative remote path resolves against the remembered directory. The default timeout is 600 s and can be changed per call. Timeout and cancellation messages explain that partial files are kept and retrying resumes the transfer.
+  - `mode` says what an existing destination file means. `overwrite` (default) replaces a file whose size or modification time differs. `new_only` copies only files that are missing and leaves existing ones untouched. `checksum` compares file contents instead of size and time; it is slower and verifies every file.
+  - `dry_run: true` lists what would be copied, one itemized line per file, and copies nothing.
+- `remote_job` submits long work with an explicit `slurm` or `process` backend. Use the returned UUID for `status`, `wait`, `logs`, or `cancel`. `forget` removes only local registration metadata; it does not cancel remote work. `forget` with `finished: true` removes every record the remote side confirmed is over, and keeps the rest.
+- `remote_job(action="transfer", host, to, source, dest, exclude?, mode?)` copies a file or directory from one remote host straight to another. See [Transfers between hosts](#transfers-between-hosts).
 
 ## Connections
 
@@ -33,11 +36,59 @@ The footer shows `remote: <hosts>` while sockets exist and refreshes every 60 se
 
 ## Jobs and logs
 
-Slurm uses the submitted script's resource directives. Job stdout/stderr go to private files under `$HOME/.local/state/pi-remote/jobs/<id>/` (HOME must be shared with compute nodes). The log action reads only the last 100 lines per file. Only registration metadata is stored locally in `remote-jobs/`.
+Slurm uses the submitted script's resource directives. Job stdout/stderr go to private files under `$HOME/.local/state/pi-remote/jobs/<id>/` (HOME must be shared with compute nodes). Only registration metadata is stored locally in `remote-jobs/`.
+
+A `process` job runs its command with `bash -c`. The exit code of a pipeline is the exit code of its last stage; start the command with `set -o pipefail` when an earlier stage must fail the job.
+
+`status` prints one line. For a `process` job it is `running elapsed=42s started=<UTC time>`, or `completed 0`, `failed <code>` or `cancelled <code>` followed by `elapsed=<n>s ended=<UTC time>`. Jobs submitted by a version before 0.5.0 report the bare state. `unknown` means the worker is gone and left no result.
+
+`wait(id, timeout?)` blocks until the job ends or the timeout passes (default 300 s) and then prints the status line. The polling runs on the remote host inside one SSH call. A timeout never stops the job; call `wait` again.
+
+`logs(id, lines?, pattern?, offset?)` reads the job's log on the remote host:
+
+- Without `offset` it returns the newest `lines` lines (default 100, at most 2000).
+- `pattern` is a Python regular expression; only matching lines are returned.
+- Every answer ends with `[<file>: <size> bytes; next offset <n>]`. Pass that number as `offset` to get only complete lines written since then, oldest first. A line that is still being written is not returned until it is complete.
+- A progress line that rewrites itself with carriage returns is shown in its latest state.
+- When the command redirects its own output, name that file as `log` at submit. `logs` then reads it first, and `output.log` only when it holds something.
+
+A pattern matches text, not meaning: a warning that contains `RuntimeError` matches `RuntimeError`. A job should report failure through its exit code, which `status` and `wait` show.
+
+### Jobs across machines
+
+Each job directory on the host holds `meta.json` with the name, backend, creation time, the `note` given at submit and the command. So a job does not depend on the machine that submitted it:
+
+- `list` shows the jobs registered on this machine.
+- `list` with `host` shows every job on that host. Jobs from another machine are marked `(not registered here)`.
+- Passing `host` together with `id` to `status`, `wait`, `logs` or `cancel` reads the job from the host and registers it here. Later calls need only the id.
+
+Use `note` to record what a job is for and what it leaves behind, for example a directory that must be kept until someone confirms its removal. pi-remote never deletes remote files or job directories.
 
 Job status uses one SSH invocation per batch, with different hosts queried in parallel and the jobs of one host split into batches that stay well inside the command size limit. An unreachable host does not delay other hosts. Corrupt local records produce warnings instead of blocking the whole list. Local records are never deleted on their own. A record is marked `(finished)` only when a successful query reported a terminal state, and `remote_job(action="forget", finished=true)` removes exactly those records. A preempted job may be requeued, and an unreadable state is never terminal, so neither loses its record. Cleanup happens when you ask for it, because listing is the only time a state is observed.
 
 Large command output uses `remote-output-cache/` in the Pi agent directory. There are 64 shared slots of 16 MiB each (1 GiB total); stdout and stderr may each occupy one slot. Once full, previews still work, but the full stream is not saved. Entries older than seven days and orphan slots older than one hour are pruned. Truncated previews and sync logs are saved separately under `remote-output-cache/spill/`, which keeps the newest 32 files, so a long run of truncated previews cannot take the slots that oversized output needs. Remote logs and project files are never pruned.
+
+## Transfers between hosts
+
+`remote_job(action="transfer", host, to, source, dest)` runs `rsync -a --partial` on the source host (`host`) and pushes to the destination (`to`). The data does not pass through this machine, and the copy continues when this machine disconnects. It is an ordinary `process` job: use `wait`, `logs`, `cancel` and `list` with its id.
+
+- `to` is an alias from this machine's SSH config, or `user@address`. Only its address, user and port are used. The source host connects directly with its own key; a `ProxyJump` or `IdentityFile` configured on this machine does not apply there.
+- `source` follows rsync: a trailing `/` copies the directory contents. The parent directory of `dest` must exist.
+- `exclude` and `mode` work as in `remote_sync`.
+
+Before anything starts, a check runs on the source host. The transfer is refused, with the reason, when:
+
+- the source path does not exist, rsync is missing on either host, or rsync on the source host is older than 3.1;
+- the source host does not know the destination's host key, or has no private key, or its key is not accepted;
+- the destination cannot be reached, or the parent directory of `dest` does not exist.
+
+The version of rsync on the destination is not checked; one older than 3.0 makes the job fail with the rsync error in its log.
+
+A refused transfer registers nothing and starts nothing. An accepted one reports the source size (before excludes) and the free space on the destination, and warns when the source is larger.
+
+`logs` with `lines: 3` shows the progress as a percentage of the whole copy. The log keeps one progress state every few seconds, not one per file. When rsync fails, the log gives its exit code and what that code means, says whether the destination still answers and how much space is free there, and notes that partial files were kept. Submit the same transfer again to resume.
+
+pi-remote does not create keys or accept host keys on your behalf. On a cluster whose nodes log in to each other by password only, a transfer needs a key on the source host first.
 
 ## Limits
 

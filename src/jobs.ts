@@ -12,20 +12,59 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ControlDir, remoteExec } from "./ssh.ts";
-import { checkAlias, shQuote } from "./script.ts";
+import { checkAlias, remotePath, shQuote, validateTimeout } from "./script.ts";
+import { SYNC_MODES, type SyncMode } from "./rsync.ts";
+import {
+  preflightCommand,
+  preflightReport,
+  resolveDestination,
+  transferCommand,
+  type TransferPlan,
+} from "./transfer.ts";
 
 type Backend = "slurm" | "process";
-interface Job {
+export interface Job {
   id: string;
   host: string;
   name: string;
   backend: Backend;
+  /** What the job is for, as given at submit. */
+  note?: string;
+  /** ISO time of submission. Records from before 0.5.0 have none. */
+  created?: string;
 }
-type Action = "status" | "logs" | "cancel";
+type Action = "status" | "logs" | "cancel" | "wait";
+
+/** Per-action inputs of `jobCommand`; each action reads only its own fields. */
+export interface JobOptions {
+  /** submit: a log file the command writes itself; `logs` then reads it first. */
+  log?: string;
+  /** logs: how many lines to return. */
+  lines?: number;
+  /** logs: keep only lines that match this Python regular expression. */
+  pattern?: string;
+  /** logs: byte offset to continue from, as reported by an earlier call. */
+  offset?: number;
+  /** wait: seconds before giving up on a job that is still running. */
+  timeout?: number;
+}
+
+/** The command is kept for reference only; a long one must not double the submit script. */
+const META_INPUT_CHARS = 8192;
+const UUID_PATTERN = /^[a-f0-9-]{36}$/;
+
+export const DEFAULT_LOG_LINES = 100;
+export const MAX_LOG_LINES = 2000;
+
+export const DEFAULT_WAIT_SECONDS = 300;
 
 const worker = `import os,signal,subprocess,sys,time
 d, command = sys.argv[1:]
+def stamp(name):
+    with open(d+'/'+name+'.tmp','w') as f: print(int(time.time()),time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),file=f)
+    os.replace(d+'/'+name+'.tmp',d+'/'+name)
 p = subprocess.Popen(['bash','-c',command],start_new_session=True)
+stamp('started')
 cancelled = False
 while p.poll() is None:
     if os.path.exists(d+'/cancel'):
@@ -34,17 +73,228 @@ while p.poll() is None:
             os.killpg(p.pid,signal.SIGTERM)
             time.sleep(1)
             os.killpg(p.pid,signal.SIGKILL)
-        except ProcessLookupError: pass
+        # macOS answers EPERM, not ESRCH, when only a zombie is left in the group.
+        except (ProcessLookupError, PermissionError): pass
         break
     time.sleep(0.5)
 code=p.wait()
+stamp('ended')
 with open(d+'/result.tmp','w') as f: print('cancelled' if cancelled else ('completed' if code==0 else 'failed'),code,file=f)
 os.replace(d+'/result.tmp',d+'/result')`;
 
-export function jobCommand(job: Job, action: Action | "submit", input = "") {
+/**
+ * Reads a job's logs on the remote host: `argv` is the job directory, the line
+ * count, an optional byte offset and an optional pattern.
+ *
+ * Without an offset it returns the newest lines. With one it returns the lines
+ * after that offset, oldest first, and never a line that is still being written,
+ * so a caller that passes each reported offset back sees every line exactly once.
+ * The main log is the file named at submit, otherwise `output.log`; an offset
+ * applies to the main log only.
+ */
+const LOG_READER = String.raw`import os, re, sys
+from collections import deque
+d, lines, offset, pattern = sys.argv[1:5]
+lines = int(lines)
+offset = int(offset) if offset else None
+try:
+    rx = re.compile(pattern) if pattern else None
+except re.error as e:
+    sys.exit('pi-remote: invalid pattern: %s' % e)
+BUDGET = 40000
+WINDOW = 8 << 20
+
+def shown(raw):
+    # A progress bar rewrites one line with carriage returns; keep its latest state.
+    text = raw.rstrip(b'\r\n').split(b'\r')[-1].decode('utf-8', 'replace')
+    if len(text) > 2000:
+        text = text[:2000] + ' [line cut, %d more characters]' % (len(text) - 2000)
+    return text
+
+def keep(text):
+    return rx is None or rx.search(text) is not None
+
+def tail(f, size):
+    out = deque(maxlen=lines)
+    if rx is None:
+        start = max(0, size - WINDOW)
+        f.seek(start)
+        data = f.read(size - start)
+        if start:
+            data = data[data.find(b'\n') + 1:]
+        nxt = size - (len(data) - data.rfind(b'\n') - 1)
+        pieces = data.split(b'\n')
+        if pieces[-1] == b'':
+            pieces.pop()
+        out.extend(shown(raw) for raw in pieces[-lines:])
+    else:
+        pos = nxt = 0
+        for raw in f:
+            pos += len(raw)
+            if raw.endswith(b'\n'):
+                nxt = pos
+            text = shown(raw)
+            if keep(text):
+                out.append(text)
+    newest, used = [], 0
+    for text in reversed(out):
+        used += len(text) + 1
+        if newest and used > BUDGET:
+            break
+        newest.append(text)
+    return newest[::-1], nxt, False
+
+def forward(f, size):
+    f.seek(offset)
+    data = f.read(min(WINDOW, size - offset))
+    end = max(data.rfind(b'\n'), data.rfind(b'\r')) + 1
+    if end == 0 and len(data) == WINDOW:
+        end = len(data)
+    out, used, pos = [], 0, 0
+    while pos < end and len(out) < lines and used < BUDGET:
+        nl = data.find(b'\n', pos, end)
+        stop = end if nl < 0 else nl + 1
+        text = shown(data[pos:stop])
+        pos = stop
+        if keep(text):
+            out.append(text)
+            used += len(text) + 1
+    return out, offset + pos, pos < end or offset + len(data) < size
+
+def section(path, label):
+    try:
+        size = os.path.getsize(path)
+        f = open(path, 'rb')
+    except OSError as e:
+        return None, '[%s: %s]' % (label, e.strerror)
+    with f:
+        if offset is None:
+            out, nxt, more = tail(f, size)
+        elif offset > size:
+            return size, '[%s: offset %d is past the end (%d bytes). The file was truncated or replaced; read again with offset 0.]' % (label, offset, size)
+        else:
+            out, nxt, more = forward(f, size)
+    foot = '[%s: %d bytes; next offset %d%s]' % (label, size, nxt, '; more available' if more else '')
+    return size, '\n'.join(out + [foot])
+
+custom = None
+try:
+    with open(d + '/logpath') as f:
+        custom = f.read().strip() or None
+except OSError:
+    pass
+files = ([(custom, custom)] if custom else []) + [(d + '/output.log', 'output.log'), (d + '/error.log', 'error.log')]
+sections, found = [], False
+for index, (path, label) in enumerate(files):
+    if index and offset is not None:
+        break
+    size, text = section(path, label)
+    found = found or size is not None
+    # Besides the main log, only files that hold something are worth a section.
+    if index == 0 or size:
+        sections.append((label, text))
+if not found:
+    sys.exit('pi-remote: no log file exists yet for this job (%s)' % ', '.join(path for path, _ in files))
+for label, text in sections:
+    if len(sections) > 1:
+        print('==> %s <==' % label)
+    print(text)`;
+
+/**
+ * `status` prints one line whose first words are the state, so `isTerminalState`
+ * and older callers read it the same way with or without the timing fields.
+ * A worker from before the timing files existed reports the bare state.
+ */
+const PROCESS_STATUS = `alive() {
+  test -r "$d/worker" || return 1
+  local pid args; pid=$(cat "$d/worker")
+  if test -d /proc/self; then grep -Fzxq -- "$d" "/proc/$pid/cmdline" 2>/dev/null
+  else
+    # No /proc (macOS, BSD). Not a pipe into grep -q: under pipefail its early exit fails the pipeline.
+    args=$(ps -ww -o args= -p "$pid" 2>/dev/null) || return 1
+    [[ $args == *"$d"* ]]
+  fi
+}
+status() {
+  local state code s0 s1 iso
+  if test -f "$d/result"; then
+    read -r state code <"$d/result" || true
+    if test -r "$d/started" && test -r "$d/ended"; then
+      read -r s0 iso <"$d/started" || true
+      read -r s1 iso <"$d/ended" || true
+      printf '%s %s elapsed=%ss ended=%s\\n' "$state" "$code" "$((s1 - s0))" "$iso"
+    else printf '%s %s\\n' "$state" "$code"; fi
+  elif alive; then
+    if test -r "$d/started"; then
+      read -r s0 iso <"$d/started" || true
+      printf 'running elapsed=%ss started=%s\\n' "$(($(date +%s) - s0))" "$iso"
+    else echo running; fi
+  # The worker may have finished between the two checks above.
+  elif test -f "$d/result"; then status
+  else echo unknown; fi
+}
+`;
+
+const SLURM_STATUS = `status() {
+  local state
+  state=$(squeue "$@" -h -j "$jid" -o %T 2>/dev/null) || state=''
+  if [[ -z $state ]]; then state=$(sacct "$@" -Xnj "$jid" -o State -P); fi
+  printf '%s %s\\n' "$jid" "\${state:-unknown}"
+}
+`;
+
+/**
+ * Poll on the remote side, so one SSH call covers the whole wait.
+ * An unreadable state ends the wait too: repeating the query would not improve it.
+ */
+function waitLoop(backend: Backend, seconds: number): string {
+  const over =
+    backend === "process"
+      ? "completed\\ *|failed\\ *|cancelled\\ *|unknown*"
+      : [...TERMINAL_STATES, "unknown"]
+          .map((state) => `*\\ ${state}*`)
+          .join("|");
+  return `end=$((SECONDS + ${Math.ceil(seconds)}))
+while :; do
+  line=$(status "$@")
+  case "$line" in ${over}) break ;; esac
+  if ((SECONDS >= end)); then break; fi
+  # Never sleep past the deadline: the queue is polled slowly, but a short wait stays short.
+  left=$((end - SECONDS))
+  sleep $((left < ${backend === "process" ? 1 : 10} ? left : ${backend === "process" ? 1 : 10}))
+done
+printf '%s\\n' "$line"`;
+}
+
+export function jobCommand(
+  job: Job,
+  action: Action | "submit",
+  input = "",
+  options: JobOptions = {},
+) {
   const pre = `set -euo pipefail\numask 077\nd="$HOME/.local/state/pi-remote/jobs/${job.id}"\n`;
   if (action === "submit") {
-    const setup = 'mkdir -p -- "${d%/*}"; mkdir -- "$d"\n';
+    // The host keeps its own description of the job, so another machine can find
+    // it and take it over without the local record.
+    const meta = JSON.stringify({
+      id: job.id,
+      name: job.name,
+      backend: job.backend,
+      created: job.created,
+      note: job.note,
+      log: options.log,
+      input:
+        input.length > META_INPUT_CHARS
+          ? `${input.slice(0, META_INPUT_CHARS)} [cut]`
+          : input,
+    });
+    const setup =
+      'mkdir -p -- "${d%/*}"; mkdir -- "$d"\n' +
+      `printf '%s\\n' ${shQuote(meta)} >"$d/meta.json"\n` +
+      // Stored absolute, because `logs` does not run in the job's directory.
+      (options.log
+        ? `log=${remotePath(options.log)}\ncase $log in /*) ;; *) log="$PWD/$log" ;; esac\nprintf '%s\\n' "$log" >"$d/logpath"\n`
+        : "");
     if (job.backend === "process") {
       return (
         pre +
@@ -61,11 +311,17 @@ export function jobCommand(job: Job, action: Action | "submit", input = "") {
     );
   }
   if (action === "logs") {
+    const lines = options.lines ?? DEFAULT_LOG_LINES;
+    if (!Number.isInteger(lines) || lines < 1 || lines > MAX_LOG_LINES)
+      throw new Error(
+        `lines must be a whole number from 1 to ${MAX_LOG_LINES}`,
+      );
+    const offset = options.offset;
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0))
+      throw new Error("offset must be a byte count of 0 or more");
     return (
       pre +
-      (job.backend === "slurm"
-        ? 'for f in "$d/output.log" "$d/error.log"; do if test -f "$f"; then tail -n 100 -- "$f"; fi; done; test -f "$d/output.log" || test -f "$d/error.log"'
-        : 'tail -n 100 -- "$d/output.log"')
+      `python3 -c ${shQuote(LOG_READER)} "$d" ${lines} ${shQuote(offset === undefined ? "" : String(offset))} ${shQuote(options.pattern ?? "")}`
     );
   }
   if (job.backend === "slurm") {
@@ -74,12 +330,15 @@ export function jobCommand(job: Job, action: Action | "submit", input = "") {
     // `|| true`: read returns 1 for a final line without a newline, which older records
     // still have, and `set -e` would abort before reporting anything useful.
     const id = `IFS=';' read -r jid cluster <"$d/slurm" || true\n[[ \${jid:-} =~ ^[0-9]+$ ]] || { echo "pi-remote: no slurm job id in $d/slurm" >&2; exit 1; }\nset --; if [[ -n \${cluster:-} ]]; then set -- -M "$cluster"; fi\n`;
+    if (action === "cancel")
+      return pre + id + 'scancel "$@" "$jid"; echo "cancel requested: $jid"';
     return (
       pre +
       id +
-      (action === "cancel"
-        ? 'scancel "$@" "$jid"; echo "cancel requested: $jid"'
-        : 'state=$(squeue "$@" -h -j "$jid" -o %T 2>/dev/null) || state=\'\'; if [[ -z $state ]]; then state=$(sacct "$@" -Xnj "$jid" -o State -P); fi; printf \'%s %s\\n\' "$jid" "${state:-unknown}"')
+      SLURM_STATUS +
+      (action === "wait"
+        ? waitLoop("slurm", options.timeout ?? DEFAULT_WAIT_SECONDS)
+        : 'status "$@"')
     );
   }
   if (action === "cancel") {
@@ -90,7 +349,10 @@ export function jobCommand(job: Job, action: Action | "submit", input = "") {
   }
   return (
     pre +
-    `if test -f "$d/result"; then cat "$d/result"; elif test -r "$d/worker" && grep -Fzxq -- "$d" "/proc/$(cat "$d/worker")/cmdline" 2>/dev/null; then echo running; else echo unknown; fi`
+    PROCESS_STATUS +
+    (action === "wait"
+      ? waitLoop("process", options.timeout ?? DEFAULT_WAIT_SECONDS)
+      : "status")
   );
 }
 
@@ -174,6 +436,37 @@ function parseStates(stdout: string, jobs: Job[]): Map<string, string> {
   );
 }
 
+/** Lists a host's job directories as JSON lines; `argv[1]` narrows it to one id. */
+const SCAN = String.raw`import json, os, sys, time
+root = os.path.expanduser('~/.local/state/pi-remote/jobs')
+only = sys.argv[1] if len(sys.argv) > 1 else ''
+try:
+    names = sorted(os.listdir(root))
+except OSError:
+    names = []
+for name in names:
+    if only and name != only:
+        continue
+    d = os.path.join(root, name)
+    # The file a backend wrote at submit identifies it, also for jobs older than meta.json.
+    marker = 'slurm' if os.path.exists(d + '/slurm') else 'worker' if os.path.exists(d + '/worker') else None
+    if not marker:
+        continue
+    meta = {}
+    try:
+        with open(d + '/meta.json') as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if not isinstance(meta, dict):
+        meta = {}
+    created = meta.get('created') or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(os.path.getmtime(d + '/' + marker)))
+    print(json.dumps({'id': name, 'name': meta.get('name'), 'backend': 'slurm' if marker == 'slurm' else 'process', 'note': meta.get('note'), 'created': created}))`;
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
+
 export function registerJobs(
   pi: ExtensionAPI,
   control: ControlDir,
@@ -216,18 +509,28 @@ export function registerJobs(
     return { jobs, warnings };
   }
 
+  function save(job: Job): void {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, `${job.id}.json`), JSON.stringify(job), {
+      mode: 0o600,
+      flag: "wx",
+    });
+  }
+
   async function run(
     job: Job,
     action: Action | "submit",
     input?: string,
     signal?: AbortSignal,
+    options?: JobOptions,
+    timeoutSeconds = 30,
   ) {
     const result = await remoteExec(
       control,
       job.host,
-      jobCommand(job, action, input),
+      jobCommand(job, action, input, options),
       {
-        timeoutSeconds: 30,
+        timeoutSeconds,
         signal,
         cwd: action === "submit" ? cwds.get(job.host) : undefined,
       },
@@ -300,8 +603,81 @@ export function registerJobs(
     return states;
   }
 
-  async function list(signal?: AbortSignal) {
-    const { jobs, warnings } = records();
+  /** Every job the host itself knows about, whichever machine submitted it. Newest first. */
+  async function scan(
+    host: string,
+    signal?: AbortSignal,
+    id = "",
+  ): Promise<Job[]> {
+    const result = await remoteExec(
+      control,
+      host,
+      `python3 -c ${shQuote(SCAN)} ${shQuote(id)}`,
+      { timeoutSeconds: 60, signal },
+    );
+    if (
+      result.exitCode !== 0 ||
+      result.timedOut ||
+      result.aborted ||
+      result.connectFailed
+    ) {
+      throw new Error(
+        result.stderr.trim() ||
+          `Could not list the jobs on ${host} (${result.exitCode})`,
+      );
+    }
+    const jobs: Job[] = [];
+    for (const line of result.stdout.split("\n")) {
+      let row: Record<string, unknown>;
+      try {
+        row = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const backend = row.backend;
+      if (
+        typeof row.id !== "string" ||
+        !UUID_PATTERN.test(row.id) ||
+        (backend !== "slurm" && backend !== "process")
+      )
+        continue;
+      const note = text(row.note);
+      const created = text(row.created);
+      jobs.push({
+        id: row.id,
+        host,
+        name: text(row.name) ?? "(unnamed)",
+        backend,
+        ...(note ? { note } : {}),
+        ...(created ? { created } : {}),
+      });
+    }
+    return jobs.sort((a, b) =>
+      (b.created ?? "").localeCompare(a.created ?? ""),
+    );
+  }
+
+  /**
+   * The registered jobs, or with `host` every job on that host: a job submitted
+   * from another machine has no record here until it is addressed by id and host.
+   */
+  async function list(signal?: AbortSignal, host?: string) {
+    const { jobs: registered, warnings } = records();
+    let jobs = registered;
+    const foreign = new Set<string>();
+    if (host) {
+      const here = new Map(
+        registered
+          .filter((job) => job.host === host)
+          .map((job) => [job.id, job]),
+      );
+      const onHost = await scan(host, signal);
+      jobs = onHost.map((job) => ({ ...job, ...here.get(job.id) }));
+      for (const job of onHost) if (!here.has(job.id)) foreign.add(job.id);
+      // A record whose remote directory is gone still belongs in the answer.
+      const seen = new Set(onHost.map((job) => job.id));
+      for (const job of here.values()) if (!seen.has(job.id)) jobs.push(job);
+    }
     const states = await queryStates(jobs, signal);
     const finished = new Set(
       jobs
@@ -310,20 +686,58 @@ export function registerJobs(
     );
     const lines = jobs.map(
       (job) =>
-        `${job.id}  ${job.name}  ${job.host}  ${job.backend}  ${states.get(job.id) ?? "unknown"}${finished.has(job.id) ? "  (finished)" : ""}`,
+        `${job.id}  ${job.name}  ${job.host}  ${job.backend}  ${states.get(job.id) ?? "unknown"}` +
+        (finished.has(job.id) ? "  (finished)" : "") +
+        (foreign.has(job.id) ? "  (not registered here)" : "") +
+        (job.created ? `  created=${job.created}` : "") +
+        (job.note ? `  # ${job.note}` : ""),
     );
-    const hint = finished.size
-      ? [
-          `[${finished.size} finished jobs. remote_job(action="forget", finished=true) removes their local records.]`,
-        ]
-      : [];
+    const forgettable = [...finished].filter((id) => !foreign.has(id)).length;
+    const hint = [
+      ...(forgettable
+        ? [
+            `[${forgettable} finished jobs. remote_job(action="forget", finished=true) removes their local records.]`,
+          ]
+        : []),
+      ...(foreign.size
+        ? [
+            `[${foreign.size} jobs on ${host} are not registered on this machine. Pass host together with id to status, logs, wait or cancel to register one.]`,
+          ]
+        : []),
+    ];
     return (
       [
         ...warnings.map((warning) => `[warning] ${warning}`),
         ...lines,
         ...hint,
-      ].join("\n") || "No registered jobs."
+      ].join("\n") ||
+      (host ? `No jobs found on ${host}.` : "No registered jobs.")
     );
+  }
+
+  /** The job for an id. With `host`, a job unknown here is read from that host and registered. */
+  async function find(
+    id: string | undefined,
+    host: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<Job> {
+    const known = records().jobs.find((job) => job.id === id);
+    if (known) {
+      if (host && checkAlias(host) !== known.host)
+        throw new Error(
+          `Job ${known.id} is registered for host ${known.host}, not ${host}`,
+        );
+      return known;
+    }
+    if (!id || !UUID_PATTERN.test(id)) throw new Error("Unknown job ID");
+    if (!host)
+      throw new Error(
+        "Unknown job ID. If the job was submitted from another machine, pass host as well, so its record can be read from that host.",
+      );
+    const [job] = await scan(checkAlias(host), signal, id);
+    if (!job) throw new Error(`No job ${id} on ${host}`);
+    save(job);
+    return job;
   }
 
   /** Remove only records the remote side confirmed are over. */
@@ -341,18 +755,81 @@ export function registerJobs(
     return `Removed ${removed.length} finished jobs; ${kept} records kept because the remote state is running or unconfirmed. Remote work was not cancelled.`;
   }
 
+  /** Register a job and start it; the record exists first, so a lost reply is recoverable. */
+  async function submit(
+    job: Job,
+    input: string,
+    signal?: AbortSignal,
+    options?: JobOptions,
+  ): Promise<string> {
+    save(job);
+    try {
+      return `Submitted ${job.name}: ${job.id} ${await run(job, "submit", input, signal, options)}`.trim();
+    } catch (error) {
+      throw new Error(
+        `Submission not confirmed. Check ${job.id} before retrying: ${String(error)}`,
+      );
+    }
+  }
+
+  /** Check on the source host that the copy can work; the error names what is missing. */
+  async function preflight(
+    plan: TransferPlan,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const result = await remoteExec(
+      control,
+      plan.host,
+      preflightCommand(plan),
+      { timeoutSeconds: 90, signal, cwd: cwds.get(plan.host) },
+    );
+    if (
+      result.exitCode !== 0 ||
+      result.timedOut ||
+      result.aborted ||
+      result.connectFailed
+    ) {
+      throw new Error(
+        `Transfer not started. ${result.stderr.trim() || `The check on ${plan.host} failed (${result.timedOut ? "timed out" : result.exitCode})`}`,
+      );
+    }
+    return preflightReport(result.stdout);
+  }
+
   pi.registerTool({
     name: "remote_job",
     label: "Remote job",
     description:
       "Submit and track long-running jobs. Choose slurm explicitly for existing sbatch scripts " +
-      "(stdout/stderr routed to private job logs); process for detached Linux shell commands. " +
-      "No automatic fallback. Logs reads the remote tail only. Forget removes only the local registration and never cancels remote work; " +
+      "(stdout/stderr routed to private job logs); process for detached Linux shell commands, run with bash -c " +
+      "(add `set -o pipefail` when an early stage of a pipeline must fail the job). No automatic fallback. " +
+      "wait blocks until the job ends or the timeout passes. logs returns the newest lines, lines that match a pattern, " +
+      "or with offset only what was written since an earlier call. " +
+      "transfer copies a file or directory from host straight to another host with rsync, as a job on the source host: " +
+      "it resumes when submitted again, and its logs show the progress. " +
+      "list shows the jobs registered on this machine; list with host shows every job on that host, also those submitted from another machine. " +
+      "Forget removes only the local registration and never cancels remote work; " +
       "forget with finished=true removes only records the remote side confirmed are over.",
-    promptSnippet: "Submit, list, inspect or cancel durable remote tasks by ID",
+    promptSnippet:
+      "Submit, wait for, inspect or cancel durable remote tasks by ID",
+    promptGuidelines: [
+      "Use remote_job with backend process for remote work that can outlast one call (training, validation runs, large copies). Do not start it through remote with setsid, nohup or a trailing &, and do not track it by PID file.",
+      "After remote_job submit, use remote_job wait instead of sleep followed by ps; read progress with remote_job logs, passing pattern to filter and the reported offset to get only new lines.",
+      "When a remote_job command redirects its own output to a file, pass that path as log at submit so that remote_job logs reads it.",
+      "Use remote_job with action transfer to copy data between two remote hosts. Do not pipe tar through ssh, and do not route the data through this machine with remote_sync.",
+    ],
     parameters: Type.Object({
       action: StringEnum(
-        ["submit", "list", "status", "logs", "cancel", "forget"] as const,
+        [
+          "submit",
+          "transfer",
+          "list",
+          "status",
+          "wait",
+          "logs",
+          "cancel",
+          "forget",
+        ] as const,
         {
           description:
             "Operation. forget deletes only the local job record; cancel remote work first if needed.",
@@ -361,7 +838,8 @@ export function registerJobs(
       host: Type.Optional(
         Type.String({
           description:
-            "SSH host alias from ~/.ssh/config; required for submit.",
+            "SSH host alias from ~/.ssh/config; required for submit and transfer (the source host). With list: show every job on that host. " +
+            "With id: lets status, wait, logs and cancel reach a job that another machine submitted.",
         }),
       ),
       backend: Type.Optional(
@@ -374,16 +852,80 @@ export function registerJobs(
           description: "Human-readable job name; required for submit.",
         }),
       ),
+      to: Type.Optional(
+        Type.String({
+          description:
+            "With transfer: destination host, as an alias from this machine's ~/.ssh/config or user@address. " +
+            "Only its address, user and port are used: the source host connects directly with its own key, without ProxyJump.",
+        }),
+      ),
+      source: Type.Optional(
+        Type.String({
+          description:
+            "With transfer: path on the source host. A trailing / copies the directory contents, as in rsync.",
+        }),
+      ),
+      dest: Type.Optional(
+        Type.String({
+          description:
+            "With transfer: path on the destination host. Its parent directory must exist.",
+        }),
+      ),
+      exclude: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "With transfer: rsync --exclude patterns.",
+        }),
+      ),
+      mode: Type.Optional(
+        StringEnum(["overwrite", "new_only", "checksum"] as const, {
+          description:
+            "With transfer: what an existing destination file means, as in remote_sync. overwrite (default), new_only or checksum.",
+        }),
+      ),
       input: Type.Optional(
         Type.String({
           description:
             "Remote sbatch script path or detached shell command; required for submit.",
         }),
       ),
+      note: Type.Optional(
+        Type.String({
+          description:
+            "With submit: what the job is for and what it leaves behind (for example a directory that must be kept). Shown by list.",
+        }),
+      ),
+      log: Type.Optional(
+        Type.String({
+          description:
+            "With submit: path of the log file the command writes itself, when it redirects its own output. logs then reads this file first.",
+        }),
+      ),
       id: Type.Optional(
         Type.String({
           description:
-            "Job UUID returned by submit; required for status, logs, cancel and forget.",
+            "Job UUID returned by submit; required for status, wait, logs, cancel and forget.",
+        }),
+      ),
+      timeout: Type.Optional(
+        Type.Number({
+          description: `With wait: seconds to wait before returning while the job still runs (default ${DEFAULT_WAIT_SECONDS}). The job is never stopped by this.`,
+        }),
+      ),
+      lines: Type.Optional(
+        Type.Number({
+          description: `With logs: number of lines to return (default ${DEFAULT_LOG_LINES}, at most ${MAX_LOG_LINES}).`,
+        }),
+      ),
+      pattern: Type.Optional(
+        Type.String({
+          description:
+            "With logs: return only lines that match this regular expression (Python syntax; `Traceback|ChildFailed` style alternation works).",
+        }),
+      ),
+      offset: Type.Optional(
+        Type.Number({
+          description:
+            'With logs: byte offset from the "next offset" of an earlier logs call. Returns only complete lines written after it, oldest first.',
         }),
       ),
       finished: Type.Optional(
@@ -396,51 +938,102 @@ export function registerJobs(
     async execute(_id, params, signal) {
       let text: string;
       if (params.action === "list") {
-        text = await list(signal);
+        text = await list(
+          signal,
+          params.host === undefined ? undefined : checkAlias(params.host),
+        );
       } else if (params.action === "submit") {
         if (!params.host || !params.backend || !params.input || !params.name) {
           throw new Error("submit requires host, backend, name and input");
         }
         if (params.backend !== "slurm" && params.backend !== "process")
           throw new Error("Invalid backend");
-        const job: Job = {
-          id: randomUUID(),
-          host: checkAlias(params.host),
-          backend: params.backend,
-          name: params.name,
+        text = await submit(
+          {
+            id: randomUUID(),
+            host: checkAlias(params.host),
+            backend: params.backend,
+            name: params.name,
+            ...(params.note ? { note: params.note } : {}),
+            created: new Date().toISOString(),
+          },
+          params.input,
+          signal,
+          { log: params.log },
+        );
+      } else if (params.action === "transfer") {
+        if (!params.host || !params.to || !params.source || !params.dest)
+          throw new Error("transfer requires host, to, source and dest");
+        const mode = (params.mode ?? "overwrite") as SyncMode;
+        if (!Object.hasOwn(SYNC_MODES, mode)) throw new Error("Invalid mode");
+        const host = checkAlias(params.host);
+        const to = checkAlias(params.to);
+        const plan: TransferPlan = {
+          host,
+          source: params.source,
+          dest: params.dest,
+          target: await resolveDestination(to),
+          exclude: params.exclude ?? [],
+          mode,
         };
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(join(dir, `${job.id}.json`), JSON.stringify(job), {
-          mode: 0o600,
-          flag: "wx",
-        });
-        try {
-          text = `Submitted ${job.name}: ${job.id} ${await run(job, "submit", params.input, signal)}`;
-        } catch (error) {
-          throw new Error(
-            `Submission not confirmed. Check ${job.id} before retrying: ${String(error)}`,
-          );
-        }
+        // Nothing is registered or started until the source host can reach the destination.
+        const report = await preflight(plan, signal);
+        const submitted = await submit(
+          {
+            id: randomUUID(),
+            host,
+            backend: "process",
+            name: params.name ?? `transfer to ${to}`,
+            ...(params.note ? { note: params.note } : {}),
+            created: new Date().toISOString(),
+          },
+          transferCommand(plan),
+          signal,
+        );
+        text = `${submitted}\n${report}\n[Copy runs on ${host}. remote_job wait blocks until it ends; remote_job logs with lines=3 shows the progress.]`;
       } else if (params.action === "forget" && params.finished) {
         if (params.id)
           throw new Error("forget takes either id or finished, not both");
         text = await forgetFinished(signal);
-      } else {
-        const { jobs } = records();
-        const job = jobs.find((job) => job.id === params.id);
+      } else if (params.action === "forget") {
+        // Local only: a job that is not registered here has nothing to forget.
+        const job = records().jobs.find((job) => job.id === params.id);
         if (!job) throw new Error("Unknown job ID");
-        if (params.action === "forget") {
-          unlinkSync(join(dir, `${job.id}.json`));
-          text = `Forgot ${job.name}: ${job.id}. Remote work was not cancelled; local metadata only was removed.`;
-        } else if (
-          params.action === "status" ||
-          params.action === "logs" ||
-          params.action === "cancel"
-        ) {
-          text = await run(job, params.action, undefined, signal);
-        } else {
-          throw new Error("Unsupported job action");
-        }
+        unlinkSync(join(dir, `${job.id}.json`));
+        text = `Forgot ${job.name}: ${job.id}. Remote work was not cancelled; local metadata only was removed.`;
+      } else if (params.action === "wait") {
+        const seconds = validateTimeout(params.timeout ?? DEFAULT_WAIT_SECONDS);
+        const job = await find(params.id, params.host, signal);
+        text = await run(
+          job,
+          "wait",
+          undefined,
+          signal,
+          { timeout: seconds },
+          // The remote loop ends by itself; the margin covers its last poll.
+          validateTimeout(Math.ceil(seconds) + 30),
+        );
+        if (!isTerminalState(text) && !/\bunknown\b/.test(text))
+          text += `\n[Still running after ${seconds}s. Call wait again; logs shows progress.]`;
+      } else if (params.action === "logs") {
+        const job = await find(params.id, params.host, signal);
+        text = await run(
+          job,
+          "logs",
+          undefined,
+          signal,
+          {
+            lines: params.lines,
+            pattern: params.pattern,
+            offset: params.offset,
+          },
+          120,
+        );
+      } else if (params.action === "status" || params.action === "cancel") {
+        const job = await find(params.id, params.host, signal);
+        text = await run(job, params.action, undefined, signal);
+      } else {
+        throw new Error("Unsupported job action");
       }
       return { content: [{ type: "text", text }], details: {} };
     },

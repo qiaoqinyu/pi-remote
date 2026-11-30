@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- `remote_job(action="wait")` blocks until a job ends or a timeout passes. The
+  polling runs on the remote host inside one SSH call, so it replaces a loop of
+  `sleep` and `ps`. A timeout never stops the job.
+- `remote_job(action="logs")` takes `lines`, `pattern` and `offset`. Every answer
+  ends with the byte offset to continue from, so a caller can read only complete
+  lines written since the last call. A progress line that rewrites itself is shown
+  in its latest state.
+- `submit` takes `log`, the file a command writes itself, and `logs` reads it
+  first. Before, `logs` read only `output.log`, which is empty when the command
+  redirects its output.
+- `submit` takes `note`, and each job directory on the host holds `meta.json`.
+  `list` with `host` shows every job on that host, also those another machine
+  submitted, and `host` together with `id` takes such a job over.
+- `remote_job(action="transfer")` copies between two remote hosts with rsync, as a
+  job on the source host. A check on the source host refuses the transfer, with the
+  reason, when the login to the destination cannot work, including a source host
+  that has no private key. The log shows progress, and a failed copy says what
+  the rsync exit code means and whether the destination still answers.
+- `remote_sync` takes `mode` (`overwrite`, `new_only`, `checksum`) and `dry_run`.
+- `remote_job` has prompt guidelines: use it instead of `setsid`, `nohup` or a
+  PID file, and use `wait` and `logs` instead of polling by hand.
+
+### Fixed
+
+- `remote_sync` works on macOS after `brew install rsync`. It called `rsync` by
+  name, and `/usr/bin` usually comes before `/opt/homebrew/bin` in `PATH`, so it
+  ran the system openrsync, which rejects `-s`. It now searches `PATH` and the
+  usual install locations for the first rsync 3.0 or newer, and names the binaries
+  it rejected when none is found.
+- A cancelled `process` job on a host without `/proc` (macOS, BSD) records its
+  result. The worker stopped on `EPERM` from `killpg` when only a zombie was left
+  in the group, and `status` stayed `unknown`. Status on such hosts identifies the
+  worker with `ps`.
+
+### Changed
+
+- `process` job status carries the run time and the start or end time. The first
+  words are unchanged (`running`, `completed 0`, `failed 7`), and jobs submitted
+  by an older version report the bare state.
+- The tool description says that `process` jobs run with `bash -c`, so a pipeline
+  needs `set -o pipefail` for an early stage to fail the job.
+
 ## 0.4.0
 
 ### Fixed
