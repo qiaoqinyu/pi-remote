@@ -13,6 +13,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { pruneCache, spillFile } from "./cache.ts";
 import { registerJobs } from "./jobs.ts";
+import { findRsync, SYNC_MODES, type SyncMode } from "./rsync.ts";
 import {
   checkAlias,
   DEFAULT_TIMEOUT_SECONDS,
@@ -266,7 +267,9 @@ export function registerRemote(
     label: "Remote sync",
     description:
       "Copy files between this machine and an SSH host with rsync over the same persistent connection. " +
-      "Never deletes files on the destination. A relative remote path is resolved against the host's remembered working directory.",
+      "Never deletes files on the destination. A relative remote path is resolved against the host's remembered working directory. " +
+      "By default a destination file is replaced when its size or modification time differs. " +
+      'Copying between two remote hosts is remote_job(action="transfer"), not remote_sync.',
     parameters: Type.Object({
       host: Type.String({ description: "SSH host alias from ~/.ssh/config" }),
       direction: StringEnum(["push", "pull"] as const, {
@@ -282,6 +285,20 @@ export function registerRemote(
       exclude: Type.Optional(
         Type.Array(Type.String(), { description: "rsync --exclude patterns" }),
       ),
+      mode: Type.Optional(
+        StringEnum(["overwrite", "new_only", "checksum"] as const, {
+          description:
+            "overwrite (default): replace files whose size or mtime differs. " +
+            "new_only: copy only files missing on the destination and leave existing ones untouched. " +
+            "checksum: compare file contents instead of size and mtime; slower, verifies every file.",
+        }),
+      ),
+      dry_run: Type.Optional(
+        Type.Boolean({
+          description:
+            "List what would be copied, one itemized line per file, without copying anything.",
+        }),
+      ),
       timeout: Type.Optional(
         Type.Number({
           description: `Seconds before rsync is stopped (default ${SYNC_TIMEOUT_SECONDS}). Partial transfers can be resumed by retrying.`,
@@ -291,6 +308,9 @@ export function registerRemote(
     async execute(_id, params, signal, _onUpdate, ctx) {
       const host = checkAlias(params.host);
       const timeout = validateTimeout(params.timeout ?? SYNC_TIMEOUT_SECONDS);
+      const mode = (params.mode ?? "overwrite") as SyncMode;
+      if (!Object.hasOwn(SYNC_MODES, mode)) throw new Error("Invalid mode");
+      const rsync = await findRsync();
       control.ensure();
       const { local, remoteSpec } = resolveSyncPaths(
         host,
@@ -301,7 +321,8 @@ export function registerRemote(
       );
       const args = [
         "-az",
-        "--partial",
+        ...SYNC_MODES[mode],
+        ...(params.dry_run ? ["-n", "--itemize-changes"] : []),
         "--stats",
         // rsync 3.0+: without it the remote shell would word-split every path.
         "-s",
@@ -320,7 +341,7 @@ export function registerRemote(
         aborted: boolean;
       }>((resolveRun, reject) => {
         const child = execFile(
-          "rsync",
+          rsync,
           args,
           { timeout: timeout * 1000, signal, maxBuffer: 4 * 1024 * 1024 },
           (error, stdout, stderr) => {
@@ -355,7 +376,9 @@ export function registerRemote(
         : output.text;
       const status =
         output.code === 0
-          ? "ok"
+          ? params.dry_run
+            ? "dry run; nothing was copied"
+            : "ok"
           : output.aborted
             ? "aborted; partial files kept, retry to resume"
             : output.timedOut

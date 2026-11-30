@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
   existsSync,
@@ -73,6 +74,22 @@ function setup() {
       rmSync(dir, { recursive: true, force: true });
     },
   };
+}
+
+/** remote_sync probes `rsync --version` before using a binary. */
+const RSYNC_VERSION_STUB =
+  'if [ "$1" = --version ]; then echo "rsync  version 3.2.7  protocol version 31"; exit 0; fi';
+
+/** An rsync that records its arguments, one per line, and prints a fixed reply. */
+function recordingRsync(t: ReturnType<typeof setup>, reply = "sent"): string {
+  const bin = join(t.dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, "rsync"),
+    `#!/bin/bash\n${RSYNC_VERSION_STUB}\nprintf '%s\\n' "$@" >${JSON.stringify(join(t.dir, "rsync.args"))}\necho ${JSON.stringify(reply)}\n`,
+    { mode: 0o700 },
+  );
+  return bin;
 }
 
 test("registers remote, remote_sync, remote_job and /remote", () => {
@@ -225,7 +242,9 @@ test("remote_sync reports its configured timeout and resume behavior", async () 
     const bin = join(t.dir, "bin");
     mkdirSync(bin);
     const rsync = join(bin, "rsync");
-    writeFileSync(rsync, "#!/bin/sh\nexec sleep 5\n", { mode: 0o700 });
+    writeFileSync(rsync, `#!/bin/sh\n${RSYNC_VERSION_STUB}\nexec sleep 5\n`, {
+      mode: 0o700,
+    });
     process.env.PATH = `${bin}:${oldPath}`;
     const remoteSync = t.tools.get("remote_sync")!;
     const result = await remoteSync.execute(
@@ -397,6 +416,7 @@ test("remote_sync works with an rsync that rejects modern options", async () => 
     writeFileSync(
       join(bin, "rsync"),
       `#!/bin/bash
+${RSYNC_VERSION_STUB}
 for arg in "$@"; do
   case $arg in
     --info*|--protect-args*) echo "rsync: $arg: unknown option" >&2; exit 1 ;;
@@ -761,5 +781,432 @@ test("remote_job forget rejects id together with finished", async () => {
     assert.equal(existsSync(world.recordPath(world.ids.processDone)), true);
   } finally {
     t.cleanup();
+  }
+});
+
+test("remote_sync passes over an old rsync and uses a newer one later in PATH", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const old = join(t.dir, "old");
+    mkdirSync(old);
+    // macOS /usr/bin/rsync: reports 2.6.9 and rejects -s.
+    writeFileSync(
+      join(old, "rsync"),
+      '#!/bin/sh\nif [ "$1" = --version ]; then echo "openrsync: protocol version 29"; echo "rsync version 2.6.9 compatible"; exit 0; fi\necho "rsync: invalid option -- s" >&2\nexit 1\n',
+      { mode: 0o700 },
+    );
+    const bin = recordingRsync(t, "sent by the newer rsync");
+    process.env.PATH = `${old}:${bin}:${oldPath}`;
+    const result = await t.tools
+      .get("remote_sync")!
+      .execute(
+        "id",
+        { host: "h1", direction: "pull", local: "dest", remote: "/tmp/src" },
+        undefined,
+        undefined,
+        t.ctx,
+      );
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /sent by the newer rsync/);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("remote_sync dry_run previews without copying, and mode selects what an existing file means", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    process.env.PATH = `${recordingRsync(t)}:${oldPath}`;
+    const sync = async (extra: Record<string, unknown>) => {
+      const result = await t.tools.get("remote_sync")!.execute(
+        "id",
+        {
+          host: "h1",
+          direction: "push",
+          local: "src/",
+          remote: "/d",
+          ...extra,
+        },
+        undefined,
+        undefined,
+        t.ctx,
+      );
+      return {
+        text: result.content[0].text,
+        args: readFileSync(join(t.dir, "rsync.args"), "utf8").split("\n"),
+      };
+    };
+
+    const plain = await sync({});
+    assert.ok(plain.args.includes("--partial"));
+    for (const option of ["-n", "--ignore-existing", "--checksum"])
+      assert.ok(!plain.args.includes(option), `default run passed ${option}`);
+
+    const preview = await sync({ dry_run: true });
+    assert.ok(preview.args.includes("-n"));
+    assert.ok(preview.args.includes("--itemize-changes"));
+    assert.match(preview.text, /dry run; nothing was copied/);
+
+    const newOnly = await sync({ mode: "new_only" });
+    assert.ok(newOnly.args.includes("--ignore-existing"));
+    // A partial file left under the final name would count as existing and never be completed.
+    assert.ok(!newOnly.args.includes("--partial"));
+    assert.ok(newOnly.args.some((arg) => arg.startsWith("--partial-dir=")));
+
+    const checksum = await sync({ mode: "checksum" });
+    assert.ok(checksum.args.includes("--checksum"));
+
+    await assert.rejects(sync({ mode: "mirror" }), /Invalid mode/);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+/**
+ * One remote host reached from any number of Pi installs: `ssh` runs the command
+ * in a local shell, with HOME pointing at the host's own directory.
+ */
+function fakeHost() {
+  const root = mkdtempSync(join(tmpdir(), "pi-remote-host-"));
+  const bin = join(root, "bin");
+  const home = join(root, "home");
+  mkdirSync(bin);
+  mkdirSync(home);
+  writeFileSync(join(bin, "ssh"), '#!/bin/bash\nexec sh -c "${!#}"\n', {
+    mode: 0o700,
+  });
+  return {
+    root,
+    bin,
+    home,
+    jobDir: (id: string) =>
+      join(home, ".local", "state", "pi-remote", "jobs", id),
+    run: async <T>(fn: () => Promise<T>): Promise<T> => {
+      const oldPath = process.env.PATH;
+      const oldHome = process.env.HOME;
+      process.env.PATH = `${bin}:${oldPath}`;
+      process.env.HOME = home;
+      try {
+        return await fn();
+      } finally {
+        process.env.PATH = oldPath;
+        if (oldHome === undefined) delete process.env.HOME;
+        else process.env.HOME = oldHome;
+      }
+    },
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+/** Call remote_job on one Pi install and return the text of its result. */
+function jobTool(
+  t: ReturnType<typeof setup>,
+  host: ReturnType<typeof fakeHost>,
+) {
+  return async (params: Record<string, unknown>): Promise<string> => {
+    const result = await host.run(() =>
+      t.tools
+        .get("remote_job")!
+        .execute("id", params, undefined, undefined, t.ctx),
+    );
+    return result.content[0].text;
+  };
+}
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+
+test("a job submitted from one machine can be found and taken over from another", async () => {
+  const host = fakeHost();
+  const laptop = setup();
+  const workstation = setup();
+  try {
+    const onWorkstation = jobTool(workstation, host);
+    const onLaptop = jobTool(laptop, host);
+    const submitted = await onWorkstation({
+      action: "submit",
+      host: "h1",
+      backend: "process",
+      name: "budget-sweep",
+      input: "echo sweeping",
+      note: "keep the env on this host until the sweep is reviewed",
+    });
+    const id = UUID.exec(submitted)![0];
+    assert.match(await onWorkstation({ action: "wait", id }), /^completed 0 /);
+    // The submitting machine lists what the job is for.
+    assert.match(
+      await onWorkstation({ action: "list" }),
+      /budget-sweep.*completed 0.*# keep the env on this host/,
+    );
+
+    // The other machine has no record of it, and says how to reach it.
+    assert.equal(await onLaptop({ action: "list" }), "No registered jobs.");
+    await assert.rejects(onLaptop({ action: "status", id }), /pass host/i);
+
+    const scanned = await onLaptop({ action: "list", host: "h1" });
+    const row = scanned.split("\n").find((line) => line.includes(id))!;
+    assert.match(row, /budget-sweep\s+h1\s+process\s+completed 0/);
+    assert.match(row, /\(not registered here\)/);
+    assert.match(row, /# keep the env on this host/);
+
+    // Naming the host with the id registers the job here; later calls need only the id.
+    assert.match(
+      await onLaptop({ action: "status", id, host: "h1" }),
+      /^completed 0 /,
+    );
+    assert.match(await onLaptop({ action: "logs", id }), /^sweeping\n/);
+    assert.match(await onLaptop({ action: "list" }), /budget-sweep/);
+    assert.doesNotMatch(
+      await onLaptop({ action: "list", host: "h1" }),
+      /not registered here/,
+    );
+  } finally {
+    laptop.cleanup();
+    workstation.cleanup();
+    host.cleanup();
+  }
+});
+
+test("a host scan includes jobs that predate recorded metadata, and skips other directories", async () => {
+  const host = fakeHost();
+  const t = setup();
+  try {
+    const legacy = randomUUID();
+    mkdirSync(host.jobDir(legacy), { recursive: true });
+    writeFileSync(join(host.jobDir(legacy), "worker"), "999999\n");
+    writeFileSync(join(host.jobDir(legacy), "result"), "failed 127\n");
+    mkdirSync(host.jobDir("not-a-job"));
+    mkdirSync(host.jobDir(randomUUID()));
+    const job = jobTool(t, host);
+    const scanned = await job({ action: "list", host: "h1" });
+    const rows = scanned.split("\n").filter((line) => UUID.test(line));
+    assert.equal(rows.length, 1);
+    assert.match(
+      rows[0],
+      new RegExp(`^${legacy}\\s+\\(unnamed\\)\\s+h1\\s+process\\s+failed 127`),
+    );
+    await assert.rejects(
+      job({ action: "status", id: randomUUID(), host: "h1" }),
+      /No job .* on h1/,
+    );
+  } finally {
+    t.cleanup();
+    host.cleanup();
+  }
+});
+
+/**
+ * Two hosts: the source runs the job, and `ssh root@10.0.0.27` from it reaches the
+ * destination. `hop` selects how that login ends; `rsync` is a stub that records
+ * its arguments, because the copy itself is rsync's business.
+ */
+function transferWorld(rsyncBody: string) {
+  const host = fakeHost();
+  const hop = join(host.root, "hop");
+  writeFileSync(
+    join(host.bin, "ssh"),
+    `#!/bin/bash
+if [[ $1 == -G ]]; then
+  printf 'user root\\nhostname 10.0.0.27\\nport 2222\\nproxyjump jump\\nidentityfile ~/.ssh/id_ed25519\\n'
+  exit 0
+fi
+for arg in "$@"; do
+  if [[ $arg == root@10.0.0.27 ]]; then
+    case $(cat ${JSON.stringify(hop)} 2>/dev/null) in
+      hostkey) echo 'Host key verification failed.' >&2; exit 255 ;;
+      denied) echo 'root@10.0.0.27: Permission denied (publickey).' >&2; exit 255 ;;
+    esac
+  fi
+done
+exec sh -c "\${!#}"
+`,
+    { mode: 0o700 },
+  );
+  writeFileSync(
+    join(host.bin, "rsync"),
+    `#!/bin/bash
+if [[ $1 == --version ]]; then echo 'rsync  version 3.2.3  protocol version 31'; exit 0; fi
+printf '%s\\n' "$@" >"$HOME/rsync.args"
+${rsyncBody}
+`,
+    { mode: 0o700 },
+  );
+  const source = join(host.root, "env");
+  const dest = join(host.root, "dest");
+  mkdirSync(source);
+  mkdirSync(dest);
+  writeFileSync(join(source, "a.txt"), "a");
+  // The source host owns a key unless a test takes it away.
+  const key = join(host.home, ".ssh", "id_ed25519");
+  mkdirSync(join(host.home, ".ssh"));
+  writeFileSync(key, "key");
+  return {
+    host,
+    source,
+    dest,
+    setHop: (mode: string) => writeFileSync(hop, mode),
+    removeKey: () => rmSync(key),
+  };
+}
+
+test("transfer copies from one host straight to another as a job with visible progress", async () => {
+  // 300 progress updates in a burst, as rsync prints one per small file.
+  const world = transferWorld(
+    `for i in $(seq 300); do printf '\\r %s  %s%%  1.00MB/s  0:00:01' "$i" "$((i / 3))"; done
+printf '\\r 300  100%%  1.00MB/s  0:00:01 (xfr#1, to-chk=0/1)\\n'
+echo 'Number of files: 1'`,
+  );
+  const t = setup();
+  try {
+    const job = jobTool(t, world.host);
+    const submitted = await job({
+      action: "transfer",
+      host: "h1",
+      to: "h2",
+      source: `${world.source}/`,
+      dest: join(world.dest, "env"),
+      exclude: ["__pycache__", "*.pyc"],
+      note: "env copy for the batch sweep; keep until reviewed",
+    });
+    const id = UUID.exec(submitted)![0];
+    assert.match(submitted, /destination free: [\d.]+ [KMGT]iB/);
+    assert.match(await job({ action: "wait", id }), /^completed 0 /);
+
+    const args = readFileSync(join(world.host.home, "rsync.args"), "utf8")
+      .trimEnd()
+      .split("\n");
+    assert.ok(args.includes("-a"));
+    assert.ok(args.includes("--partial"));
+    assert.ok(args.includes("--info=progress2"));
+    assert.ok(args.includes("--exclude=__pycache__"));
+    assert.ok(args.includes("--exclude=*.pyc"));
+    // The source host logs in with its own key, directly: no ProxyJump of this machine.
+    const shell = args[args.indexOf("-e") + 1];
+    assert.match(shell, /^ssh .*BatchMode=yes.* -p 2222$/);
+    assert.doesNotMatch(shell, /jump/);
+    assert.deepEqual(args.slice(-2), [
+      `${world.source}/`,
+      `root@10.0.0.27:${join(world.dest, "env")}`,
+    ]);
+
+    const logs = await job({ action: "logs", id });
+    assert.match(logs, /300 +100%.*to-chk=0\/1/);
+    assert.match(logs, /Number of files: 1/);
+    assert.match(logs, /\[transfer\] complete/);
+    // The log keeps a few progress states, not one per file.
+    const raw = readFileSync(join(world.host.jobDir(id), "output.log"), "utf8");
+    assert.ok(raw.split("\r").length < 20, `${raw.split("\r").length} states`);
+    assert.match(
+      await job({ action: "list" }),
+      /# env copy for the batch sweep/,
+    );
+  } finally {
+    t.cleanup();
+    world.host.cleanup();
+  }
+});
+
+test("transfer does not start when the source host cannot log in to the destination, and says why", async () => {
+  const world = transferWorld("exit 0");
+  const t = setup();
+  try {
+    const job = jobTool(t, world.host);
+    const params = {
+      action: "transfer",
+      host: "h1",
+      to: "h2",
+      source: world.source,
+      dest: world.dest,
+    };
+    world.setHop("hostkey");
+    await assert.rejects(
+      job(params),
+      /h1 does not know the host key of root@10\.0\.0\.27[\s\S]*ssh -p 2222 root@10\.0\.0\.27/,
+    );
+    world.setHop("denied");
+    await assert.rejects(job(params), /did not accept the key of h1/);
+    world.setHop("ok");
+    await assert.rejects(
+      job({ ...params, source: join(world.host.root, "missing") }),
+      /source path does not exist on h1/,
+    );
+    await assert.rejects(
+      job({ ...params, dest: join(world.dest, "no", "parent", "env") }),
+      /directory .*no\/parent does not exist on root@10\.0\.0\.27/,
+    );
+    // Nothing was started or registered by the refused attempts.
+    assert.equal(await job({ action: "list" }), "No registered jobs.");
+    assert.equal(existsSync(join(world.host.home, "rsync.args")), false);
+    assert.equal(existsSync(world.host.jobDir("")), false);
+  } finally {
+    t.cleanup();
+    world.host.cleanup();
+  }
+});
+
+test("a failed transfer reports the rsync error, whether the destination still answers, and how to resume", async () => {
+  const world = transferWorld(
+    `echo 'rsync: write failed on "/data/env/big.bin": No space left on device (28)' >&2
+exit 11`,
+  );
+  const t = setup();
+  try {
+    const job = jobTool(t, world.host);
+    const submitted = await job({
+      action: "transfer",
+      host: "h1",
+      to: "h2",
+      source: world.source,
+      dest: world.dest,
+      mode: "new_only",
+    });
+    const id = UUID.exec(submitted)![0];
+    assert.match(await job({ action: "wait", id }), /^failed 11 /);
+    const logs = await job({ action: "logs", id });
+    assert.match(logs, /No space left on device/);
+    assert.match(logs, /\[transfer\] rsync exit 11: .*disk/);
+    assert.match(
+      logs,
+      /\[transfer\] destination answers now; free space there: /,
+    );
+    assert.match(logs, /submit the same transfer again to resume/);
+    const args = readFileSync(join(world.host.home, "rsync.args"), "utf8");
+    assert.match(args, /^--ignore-existing$/m);
+  } finally {
+    t.cleanup();
+    world.host.cleanup();
+  }
+});
+
+test("transfer says at once when the source host has no key to log in with", async () => {
+  const world = transferWorld("exit 0");
+  const t = setup();
+  try {
+    const job = jobTool(t, world.host);
+    const params = {
+      action: "transfer",
+      host: "h1",
+      to: "h2",
+      source: world.source,
+      dest: world.dest,
+    };
+    world.removeKey();
+    // Accepting the host key alone would only lead to the next refusal.
+    world.setHop("hostkey");
+    await assert.rejects(
+      job(params),
+      /does not know the host key of root@10\.0\.0\.27[\s\S]*h1 also has no private key/,
+    );
+    world.setHop("denied");
+    await assert.rejects(
+      job(params),
+      /h1 has no private key[\s\S]*ssh-keygen[\s\S]*authorized_keys of root/,
+    );
+  } finally {
+    t.cleanup();
+    world.host.cleanup();
   }
 });

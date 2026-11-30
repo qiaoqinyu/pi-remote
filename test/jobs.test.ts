@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -30,10 +32,16 @@ test("detached task records exit code and limits the log query", async () => {
     run("submit");
     for (let i = 0; i < 30 && !run("status").startsWith("failed"); i++)
       await new Promise((r) => setTimeout(r, 100));
-    assert.equal(run("status"), "failed 7");
+    // The state and exit code stay first, so older parsers keep working.
+    assert.match(
+      run("status"),
+      /^failed 7 elapsed=\d+s ended=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/,
+    );
     const lines = run("logs").split("\n");
-    assert.equal(lines.length, 100);
     assert.equal(lines[0], "51");
+    assert.equal(lines[99], "150");
+    assert.match(lines[100], /^\[output\.log: \d+ bytes; next offset \d+\]$/);
+    assert.equal(lines.length, 101);
   } finally {
     rmSync(dir, { recursive: true });
   }
@@ -192,6 +200,264 @@ test("a slurm record written without a trailing newline still works", () => {
       assert.equal(run("status"), "12345 COMPLETED");
       assert.equal(run("cancel"), "cancel requested: 12345");
     });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** A scratch HOME standing in for the remote host, with the job script run by local bash. */
+function processJob(input: string, options?: { log?: string; note?: string }) {
+  const home = mkdtempSync(join(tmpdir(), "pi-job-test-"));
+  const job = {
+    id: randomUUID(),
+    host: "test",
+    name: "example",
+    backend: "process" as const,
+  };
+  const run = (
+    action: "submit" | "logs" | "status" | "cancel" | "wait",
+    query?: Parameters<typeof jobCommand>[3],
+  ) =>
+    execFileSync(
+      "bash",
+      [
+        "-c",
+        jobCommand(job, action, input, action === "submit" ? options : query),
+      ],
+      { env: { ...process.env, HOME: home }, cwd: home, encoding: "utf8" },
+    ).trim();
+  return {
+    job,
+    home,
+    run,
+    dir: join(home, ".local", "state", "pi-remote", "jobs", job.id),
+    /** Stop whatever is still running, then remove the scratch HOME. */
+    cleanup: async () => {
+      try {
+        run("cancel");
+        run("wait", { timeout: 10 });
+      } catch {
+        // Nothing was submitted, or it is already over.
+      }
+      rmSync(home, { recursive: true, force: true });
+    },
+  };
+}
+
+test("wait returns as soon as the job ends, with its exit code and run time", async () => {
+  const t = processJob("sleep 1; exit 3");
+  try {
+    t.run("submit");
+    const started = Date.now();
+    assert.match(
+      t.run("wait", { timeout: 30 }),
+      /^failed 3 elapsed=\d+s ended=\S+Z$/,
+    );
+    assert.ok(Date.now() - started < 10_000, "wait did not stop at job end");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("wait stops at its timeout and reports a job that is still running", async () => {
+  const t = processJob("sleep 60");
+  try {
+    t.run("submit");
+    const started = Date.now();
+    assert.match(
+      t.run("wait", { timeout: 1 }),
+      /^running elapsed=\d+s started=\S+Z$/,
+    );
+    assert.ok(Date.now() - started < 8_000, "wait ignored its timeout");
+    assert.match(t.run("status"), /^running elapsed=\d+s started=\S+Z$/);
+    t.run("cancel");
+    assert.match(t.run("wait", { timeout: 30 }), /^cancelled -?\d+ elapsed=/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+/** The log text without the trailing `[file: N bytes; next offset M]` line. */
+function body(logs: string): string[] {
+  const lines = logs.split("\n");
+  assert.match(lines.at(-1)!, /^\[.*: \d+ bytes; next offset \d+.*\]$/);
+  return lines.slice(0, -1);
+}
+
+test("logs keeps only lines that match a pattern, up to the requested count", async () => {
+  const t = processJob(
+    'for i in $(seq 40); do echo "step $i"; if ((i % 10 == 0)); then echo "RuntimeError: boom $i"; fi; done',
+  );
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    assert.deepEqual(
+      body(t.run("logs", { pattern: "Traceback|RuntimeError" })),
+      [
+        "RuntimeError: boom 10",
+        "RuntimeError: boom 20",
+        "RuntimeError: boom 30",
+        "RuntimeError: boom 40",
+      ],
+    );
+    assert.deepEqual(
+      body(t.run("logs", { pattern: "^RuntimeError", lines: 2 })),
+      ["RuntimeError: boom 30", "RuntimeError: boom 40"],
+    );
+    assert.deepEqual(body(t.run("logs", { lines: 1 })), [
+      "RuntimeError: boom 40",
+    ]);
+    assert.throws(
+      () => t.run("logs", { pattern: "(" }),
+      /pi-remote: invalid pattern/,
+    );
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("logs with an offset returns only complete lines written since that offset", async () => {
+  const t = processJob("true");
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    const log = join(t.dir, "output.log");
+    writeFileSync(log, "one\ntwo\n");
+    assert.match(t.run("logs"), /\[output\.log: 8 bytes; next offset 8\]$/);
+    assert.equal(
+      t.run("logs", { offset: 8 }),
+      "[output.log: 8 bytes; next offset 8]",
+    );
+
+    // A line still being written is not returned, so it is never cut in two.
+    appendFileSync(log, "three\npart");
+    assert.equal(
+      t.run("logs", { offset: 8 }),
+      "three\n[output.log: 18 bytes; next offset 14]",
+    );
+    appendFileSync(log, "ial\n");
+    assert.equal(
+      t.run("logs", { offset: 14 }),
+      "partial\n[output.log: 22 bytes; next offset 22]",
+    );
+
+    // More new lines than requested: the offset stops after the last one returned.
+    assert.equal(
+      t.run("logs", { offset: 0, lines: 2 }),
+      "one\ntwo\n[output.log: 22 bytes; next offset 8; more available]",
+    );
+    assert.match(
+      t.run("logs", { offset: 99 }),
+      /offset 99 is past the end \(22 bytes\).*offset 0/,
+    );
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("logs shows the latest state of a progress line that rewrites itself", async () => {
+  const t = processJob("true");
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    const log = join(t.dir, "output.log");
+    writeFileSync(log, "start\n10%\r20%\r30%");
+    assert.deepEqual(body(t.run("logs")), ["start", "30%"]);
+    // Incremental reads advance through finished rewrites and report the newest one.
+    assert.equal(
+      t.run("logs", { offset: 0 }),
+      "start\n20%\n[output.log: 17 bytes; next offset 14]",
+    );
+    appendFileSync(log, "\r100%\n");
+    assert.equal(
+      t.run("logs", { offset: 14 }),
+      "100%\n[output.log: 23 bytes; next offset 23]",
+    );
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("logs reads the file a command writes itself when submit names it", async () => {
+  const t = processJob("echo from-launcher; echo own-line >own.log", {
+    log: "own.log",
+  });
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    // Relative paths resolve against the directory the job started in.
+    const own = join(realpathSync(t.home), "own.log");
+    assert.equal(
+      t.run("logs"),
+      [
+        `==> ${own} <==`,
+        "own-line",
+        `[${own}: 9 bytes; next offset 9]`,
+        "==> output.log <==",
+        "from-launcher",
+        "[output.log: 14 bytes; next offset 14]",
+      ].join("\n"),
+    );
+    // An offset belongs to one file: the job's main log.
+    assert.equal(
+      t.run("logs", { offset: 9 }),
+      `[${own}: 9 bytes; next offset 9]`,
+    );
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("logs fails clearly while a job has written no log yet", async () => {
+  const t = processJob("true");
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    rmSync(join(t.dir, "output.log"));
+    assert.throws(() => t.run("logs"), /pi-remote: no log file exists yet/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("slurm wait returns a finished job at once and honours a short timeout", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-slurm-wait-"));
+  const jobDir = join(
+    dir,
+    ".local",
+    "state",
+    "pi-remote",
+    "jobs",
+    SLURM_JOB.id,
+  );
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(jobDir, { recursive: true });
+  // Job 22222 stays in the queue; any other id has left it and is in the accounting.
+  for (const [name, body] of [
+    ["squeue", 'case "$*" in *22222*) echo RUNNING ;; *) exit 1 ;; esac'],
+    ["sacct", "echo COMPLETED"],
+  ] as const)
+    writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o700 });
+  const wait = (timeout: number) =>
+    execFileSync(
+      "bash",
+      ["-c", jobCommand(SLURM_JOB, "wait", "", { timeout })],
+      {
+        env: { ...process.env, HOME: dir, PATH: `${bin}:${process.env.PATH}` },
+        encoding: "utf8",
+      },
+    ).trim();
+  try {
+    writeFileSync(join(jobDir, "slurm"), "12345\n");
+    let started = Date.now();
+    assert.equal(wait(60), "12345 COMPLETED");
+    assert.ok(Date.now() - started < 5_000, "wait polled a finished job");
+
+    writeFileSync(join(jobDir, "slurm"), "22222\n");
+    started = Date.now();
+    assert.equal(wait(2), "22222 RUNNING");
+    assert.ok(Date.now() - started < 7_000, "wait overran a 2 s timeout");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
