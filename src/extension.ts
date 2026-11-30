@@ -30,6 +30,7 @@ const CWD_ENTRY = "remote-cwd";
 const SYNC_TIMEOUT_SECONDS = 600;
 const STATUS_REFRESH_MS = 60_000;
 /** Chunks arrive far faster than a terminal can use them; one frame per 100 ms is enough. */
+const SYNC_MAX_BUFFER = 4 * 1024 * 1024;
 const PREVIEW_INTERVAL_MS = 100;
 
 function spill(text: string): string {
@@ -93,7 +94,7 @@ export function resolveSyncPaths(
   const remote =
     homeRelative || isAbsolute(remotePath) || !remoteCwd
       ? remotePath
-      : `${remoteCwd}/${remotePath}`;
+      : `${remoteCwd.replace(/\/+$/, "")}/${remotePath}`;
   // rsync -s passes paths verbatim, and remote rsync starts in $HOME, so ~/x becomes ./x.
   return {
     local,
@@ -339,21 +340,41 @@ export function registerRemote(
         text: string;
         timedOut: boolean;
         aborted: boolean;
+        overLimit: boolean;
       }>((resolveRun, reject) => {
         const child = execFile(
           rsync,
           args,
-          { timeout: timeout * 1000, signal, maxBuffer: 4 * 1024 * 1024 },
+          { timeout: timeout * 1000, signal, maxBuffer: SYNC_MAX_BUFFER },
           (error, stdout, stderr) => {
             const text = `${stdout}${stderr}`.trim();
             if (!error) {
-              resolveRun({ code: 0, text, timedOut: false, aborted: false });
+              resolveRun({
+                code: 0,
+                text,
+                timedOut: false,
+                aborted: false,
+                overLimit: false,
+              });
+            } else if (
+              (error as NodeJS.ErrnoException).code ===
+              "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+            ) {
+              // rsync filled the buffer and was killed there, not at the timeout.
+              resolveRun({
+                code: null,
+                text,
+                timedOut: false,
+                aborted: false,
+                overLimit: true,
+              });
             } else if ("code" in error && typeof error.code === "number") {
               resolveRun({
                 code: error.code,
                 text,
                 timedOut: false,
                 aborted: false,
+                overLimit: false,
               });
             } else if ((error as NodeJS.ErrnoException).code === "ENOENT") {
               reject(new Error("rsync is not installed on this machine"));
@@ -363,6 +384,7 @@ export function registerRemote(
                 text: `${text}${text ? "\n" : ""}${error.message}`,
                 timedOut: Boolean(error.killed) && !signal?.aborted,
                 aborted: signal?.aborted ?? false,
+                overLimit: false,
               });
             }
           },
@@ -374,20 +396,30 @@ export function registerRemote(
       const syncText = preview.truncated
         ? `${preview.content}\n[Full output: ${spill(output.text)}]`
         : output.text;
-      const status =
-        output.code === 0
+      // rsync 24 means some source files vanished mid-run; the rest was copied. That is
+      // normal for live directories (logs, caches), so it is not a failure of the copy.
+      const vanished = output.code === 24;
+      const status = output.overLimit
+        ? params.dry_run
+          ? `output exceeded the 4 MB buffer; nothing was copied (narrow it with exclude, or use remote_job transfer)`
+          : `output exceeded the 4 MB buffer; rsync was stopped mid-copy, so the copy may be incomplete - check the host`
+        : output.code === 0
           ? params.dry_run
             ? "dry run; nothing was copied"
             : "ok"
-          : params.dry_run
-            ? output.aborted
-              ? "dry run stopped; nothing was copied"
-              : `dry run timed out after ${timeout}s; nothing was copied`
-            : output.aborted
-              ? "aborted; partial files kept, retry to resume"
-              : output.timedOut
-                ? `timed out after ${timeout}s; partial files kept, retry to resume`
-                : `exit ${output.code ?? "unknown"}`;
+          : vanished
+            ? params.dry_run
+              ? "dry run; some source files disappeared while it ran"
+              : "exit 24: some source files disappeared while the copy ran; the rest was copied"
+            : params.dry_run
+              ? output.aborted
+                ? "dry run stopped; nothing was copied"
+                : `dry run timed out after ${timeout}s; nothing was copied`
+              : output.aborted
+                ? "aborted; partial files kept, retry to resume"
+                : output.timedOut
+                  ? `timed out after ${timeout}s; partial files kept, retry to resume`
+                  : `exit ${output.code ?? "unknown"}`;
       return {
         content: [
           {
@@ -400,8 +432,9 @@ export function registerRemote(
           exitCode: output.code,
           timedOut: output.timedOut,
           aborted: output.aborted,
+          overLimit: output.overLimit,
         },
-        ...(output.code === 0 ? {} : { isError: true }),
+        ...(output.code === 0 || vanished ? {} : { isError: true }),
       };
     },
   });

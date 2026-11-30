@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -103,8 +104,10 @@ except re.error as e:
     sys.exit('pi-remote: invalid pattern: %s' % e)
 # The answer has to fit a tool result; beyond that the caller pages with offset.
 BUDGET = 40000
-# Only the tail of one window is ever read, so a multi-gigabyte log stays cheap.
+# Only the tail is read, one window at a time, so a multi-gigabyte log stays cheap.
 WINDOW = 8 << 20
+# A pattern that matches nothing must not read a whole multi-gigabyte log.
+SCAN = 64 << 20
 
 def shown(raw):
     # A progress bar rewrites one line with carriage returns; keep its latest state.
@@ -118,26 +121,51 @@ def keep(text):
 
 def tail(f, size):
     out = deque(maxlen=lines)
+    # End of the last complete line: a trailing line without a newline is shown, but
+    # the next offset must not stop inside it.
+    start = max(0, size - WINDOW)
+    f.seek(start)
+    data = f.read(size - start)
+    cut_at = data.rfind(b'\n')
+    nxt = start + cut_at + 1 if cut_at >= 0 else start
+    extra = ''
     if rx is None:
-        start = max(0, size - WINDOW)
-        f.seek(start)
-        data = f.read(size - start)
         if start:
             data = data[data.find(b'\n') + 1:]
-        nxt = size - (len(data) - data.rfind(b'\n') - 1)
         pieces = data.split(b'\n')
         if pieces[-1] == b'':
             pieces.pop()
         out.extend(shown(raw) for raw in pieces[-lines:])
     else:
-        pos = nxt = 0
-        for raw in f:
-            pos += len(raw)
-            if raw.endswith(b'\n'):
-                nxt = pos
-            text = shown(raw)
-            if keep(text):
-                out.append(text)
+        # Newest window first, so the newest matches cost the tail they sit in, not the
+        # whole file. A match older than SCAN is not searched for.
+        found, pos, scanned = [], size, 0
+        while pos > 0 and len(found) < lines and scanned < SCAN:
+            window_start = max(0, pos - WINDOW)
+            f.seek(window_start)
+            chunk = f.read(pos - window_start)
+            scanned += len(chunk)
+            first = 0
+            if window_start:
+                newline = chunk.find(b'\n')
+                if newline < 0:
+                    break
+                first = newline + 1
+            pieces = chunk[first:].split(b'\n')
+            if pieces[-1] == b'':
+                pieces.pop()
+            for raw in reversed(pieces):
+                if not raw:
+                    continue
+                text = shown(raw)
+                if keep(text):
+                    found.append(text)
+                    if len(found) >= lines:
+                        break
+            pos = window_start + first
+        if scanned >= SCAN and pos > 0:
+            extra = 'searched only the last %d MiB for the pattern' % (scanned >> 20)
+        out.extend(reversed(found))
     newest, used, cut = [], 0, False
     for text in reversed(out):
         used += len(text) + 1
@@ -145,7 +173,7 @@ def tail(f, size):
             cut = True
             break
         newest.append(text)
-    return newest[::-1], nxt, False, cut
+    return newest[::-1], nxt, False, cut, extra
 
 def forward(f, size):
     f.seek(offset)
@@ -162,7 +190,7 @@ def forward(f, size):
         if keep(text):
             out.append(text)
             used += len(text) + 1
-    return out, offset + pos, pos < end or offset + len(data) < size, False
+    return out, offset + pos, pos < end or offset + len(data) < size, False, ''
 
 def section(path, label):
     try:
@@ -172,15 +200,17 @@ def section(path, label):
         return None, '[%s: %s]' % (label, e.strerror)
     with f:
         if offset is None:
-            out, nxt, more, cut = tail(f, size)
+            out, nxt, more, cut, extra = tail(f, size)
         elif offset > size:
             return size, '[%s: offset %d is past the end (%d bytes). The file was truncated or replaced; read again with offset 0.]' % (label, offset, size)
         else:
-            out, nxt, more, cut = forward(f, size)
+            out, nxt, more, cut, extra = forward(f, size)
     note = '; more available' if more else ''
     # Never return fewer lines than asked for without saying why.
     if cut:
         note += '; cut at the size budget after %d lines' % len(out)
+    if extra:
+        note += '; ' + extra
     foot = '[%s: %d bytes; next offset %d%s]' % (label, size, nxt, note)
     return size, '\n'.join(out + [foot])
 
@@ -487,6 +517,24 @@ function text(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
+/**
+ * Write one job record. A file with this id that failed validation is kept next to it
+ * and replaced, so re-registering a job whose record was damaged cannot fail with a
+ * bare `EEXIST`.
+ */
+export function saveRecord(dir: string, job: Job): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, `${job.id}.json`);
+  const body = JSON.stringify(job);
+  try {
+    writeFileSync(path, body, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    renameSync(path, `${path}.invalid-${Date.now()}`);
+    writeFileSync(path, body, { mode: 0o600, flag: "wx" });
+  }
+}
+
 export function registerJobs(
   pi: ExtensionAPI,
   control: ControlDir,
@@ -530,11 +578,7 @@ export function registerJobs(
   }
 
   function save(job: Job): void {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(dir, `${job.id}.json`), JSON.stringify(job), {
-      mode: 0o600,
-      flag: "wx",
-    });
+    saveRecord(dir, job);
   }
 
   async function run(

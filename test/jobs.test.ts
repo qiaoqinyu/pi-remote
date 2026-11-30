@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -13,7 +14,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { isFinishedState, isTerminalState, jobCommand } from "../src/jobs.ts";
+import {
+  isFinishedState,
+  isTerminalState,
+  jobCommand,
+  saveRecord,
+} from "../src/jobs.ts";
 
 test("detached task records exit code and limits the log query", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-job-test-"));
@@ -522,4 +528,57 @@ test("a wait ends for every state that will not change again, and only those", (
     "",
   ])
     assert.equal(isFinishedState(state), false, state);
+});
+
+test("logs finds a pattern older than the tail window instead of reading only that window", async () => {
+  const t = processJob("true");
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    // More than one 8 MiB window, with the only match before all of it.
+    const filler = "filler line\n".repeat(800_000);
+    writeFileSync(join(t.dir, "output.log"), `NEEDLE at the start\n${filler}`);
+    const logs = t.run("logs", { pattern: "NEEDLE", lines: 1 });
+    assert.deepEqual(body(logs), ["NEEDLE at the start"]);
+    assert.doesNotMatch(logs, /searched only/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("logs returns the newest matches of a pattern, not the oldest", async () => {
+  const t = processJob(
+    'for i in $(seq 300); do if ((i % 100 == 0)); then echo "boom $i"; fi; done',
+  );
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    assert.deepEqual(body(t.run("logs", { pattern: "boom", lines: 2 })), [
+      "boom 200",
+      "boom 300",
+    ]);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("saveRecord replaces a record that failed validation and keeps a copy", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-job-record-"));
+  const job = {
+    id: randomUUID(),
+    host: "test",
+    name: "example",
+    backend: "process" as const,
+  };
+  try {
+    const record = join(dir, `${job.id}.json`);
+    writeFileSync(record, "{not json");
+    saveRecord(dir, job);
+    assert.equal(JSON.parse(readFileSync(record, "utf8")).id, job.id);
+    const kept = readdirSync(dir).filter((name) => name.includes(".invalid-"));
+    assert.equal(kept.length, 1);
+    assert.equal(readFileSync(join(dir, kept[0]!), "utf8"), "{not json");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -237,6 +237,86 @@ test("remote_sync path mapping preserves trailing slash, ~ and remembered cwd", 
   );
 });
 
+test("remote_sync maps a remembered root cwd without a double slash", () => {
+  assert.deepEqual(resolveSyncPaths("h", ".", "relative/file", "/work", "/"), {
+    local: "/work",
+    remoteSpec: "h:/relative/file",
+  });
+  assert.deepEqual(
+    resolveSyncPaths("h", ".", "relative/file", "/work", "/remote/base/"),
+    { local: "/work", remoteSpec: "h:/remote/base/relative/file" },
+  );
+});
+
+test("remote_sync reports a filled output buffer as such, not as a timeout", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "rsync"),
+      `#!/bin/sh\n${RSYNC_VERSION_STUB}\nexec python3 -c 'import sys; sys.stdout.write("x" * 5000000)'\n`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const result = await t.tools.get("remote_sync")!.execute(
+      "id",
+      {
+        host: "h1",
+        direction: "push",
+        local: "source",
+        remote: "/tmp/dest",
+        dry_run: true,
+      },
+      undefined,
+      undefined,
+      t.ctx,
+    );
+    assert.equal(result.isError, true);
+    assert.match(
+      result.content[0].text,
+      /output exceeded the 4 MB buffer; nothing was copied/,
+    );
+    assert.doesNotMatch(result.content[0].text, /timed out/);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("remote_sync treats rsync exit 24 as a completed copy with vanished files", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "rsync"),
+      `#!/bin/sh\n${RSYNC_VERSION_STUB}\necho "file has vanished: /tmp/x"\nexit 24\n`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const result = await t.tools
+      .get("remote_sync")!
+      .execute(
+        "id",
+        { host: "h1", direction: "push", local: "source", remote: "/tmp/dest" },
+        undefined,
+        undefined,
+        t.ctx,
+      );
+    assert.equal(result.isError, undefined);
+    assert.match(
+      result.content[0].text,
+      /exit 24: some source files disappeared while the copy ran; the rest was copied/,
+    );
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
 test("remote_sync reports its configured timeout and resume behavior", async () => {
   const t = setup();
   const oldPath = process.env.PATH;
