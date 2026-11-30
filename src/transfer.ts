@@ -147,8 +147,17 @@ if [[ -n $missing ]]; then
 fi
 free=\${out##*$'\\n'}
 if [[ $free =~ ^[0-9]+$ ]]; then echo "FREE_KB $free"; fi
-# Bounded: counting a large tree must not hold up the submission.
-if command -v timeout >/dev/null 2>&1 && size=$(timeout 20 du -sk -- "$src" 2>/dev/null); then echo "SIZE_KB \${size%%[!0-9]*}"; fi
+# Counting a large tree must not hold up the submission, and a plain macOS has no
+# timeout command: run du in the background and stop waiting after 20 s.
+if size_file=$(mktemp 2>/dev/null); then
+  du -sk -- "$src" >"$size_file" 2>/dev/null & du_pid=$!
+  ( sleep 20; kill -TERM "$du_pid" 2>/dev/null ) >/dev/null 2>&1 & watch_pid=$!
+  wait "$du_pid" 2>/dev/null
+  kill -TERM "$watch_pid" 2>/dev/null
+  read -r size _ <"$size_file" || true
+  rm -f -- "$size_file"
+  if [[ \${size:-} =~ ^[0-9]+$ ]]; then echo "SIZE_KB $size"; fi
+fi
 `;
 }
 
@@ -224,10 +233,16 @@ rc=\${PIPESTATUS[0]}
 if ((rc == 0)); then echo "[transfer] complete"; exit 0; fi
 ${EXIT_REASONS}
 echo "[transfer] rsync exit $rc: $why"
-if free=$(${hop(plan.target)} ${shQuote(target)} ${shQuote(freeSpaceProbe(dest))} 2>&1); then
-  echo "[transfer] destination answers now; free space there: $((free / 1024)) MiB"
+# stderr is kept apart: ssh may print a banner there, and it must not reach the arithmetic.
+if answer=$(${hop(plan.target)} ${shQuote(target)} ${shQuote(freeSpaceProbe(dest))} 2>&1); then
+  free=\${answer##*$'\\n'}
+  if [[ $free =~ ^[0-9]+$ ]]; then
+    echo "[transfer] destination answers now; free space there: $((free / 1024)) MiB"
+  else
+    echo "[transfer] destination answers now; its free space could not be read"
+  fi
 else
-  echo "[transfer] destination does not answer now: $free"
+  echo "[transfer] destination does not answer now: $answer"
 fi
 echo "[transfer] partial files were kept; submit the same transfer again to resume"
 exit "$rc"

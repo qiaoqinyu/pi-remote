@@ -101,7 +101,9 @@ try:
     rx = re.compile(pattern) if pattern else None
 except re.error as e:
     sys.exit('pi-remote: invalid pattern: %s' % e)
+# The answer has to fit a tool result; beyond that the caller pages with offset.
 BUDGET = 40000
+# Only the tail of one window is ever read, so a multi-gigabyte log stays cheap.
 WINDOW = 8 << 20
 
 def shown(raw):
@@ -136,13 +138,14 @@ def tail(f, size):
             text = shown(raw)
             if keep(text):
                 out.append(text)
-    newest, used = [], 0
+    newest, used, cut = [], 0, False
     for text in reversed(out):
         used += len(text) + 1
         if newest and used > BUDGET:
+            cut = True
             break
         newest.append(text)
-    return newest[::-1], nxt, False
+    return newest[::-1], nxt, False, cut
 
 def forward(f, size):
     f.seek(offset)
@@ -159,7 +162,7 @@ def forward(f, size):
         if keep(text):
             out.append(text)
             used += len(text) + 1
-    return out, offset + pos, pos < end or offset + len(data) < size
+    return out, offset + pos, pos < end or offset + len(data) < size, False
 
 def section(path, label):
     try:
@@ -169,12 +172,16 @@ def section(path, label):
         return None, '[%s: %s]' % (label, e.strerror)
     with f:
         if offset is None:
-            out, nxt, more = tail(f, size)
+            out, nxt, more, cut = tail(f, size)
         elif offset > size:
             return size, '[%s: offset %d is past the end (%d bytes). The file was truncated or replaced; read again with offset 0.]' % (label, offset, size)
         else:
-            out, nxt, more = forward(f, size)
-    foot = '[%s: %d bytes; next offset %d%s]' % (label, size, nxt, '; more available' if more else '')
+            out, nxt, more, cut = forward(f, size)
+    note = '; more available' if more else ''
+    # Never return fewer lines than asked for without saying why.
+    if cut:
+        note += '; cut at the size budget after %d lines' % len(out)
+    foot = '[%s: %d bytes; next offset %d%s]' % (label, size, nxt, note)
     return size, '\n'.join(out + [foot])
 
 custom = None
@@ -248,16 +255,13 @@ const SLURM_STATUS = `status() {
  * An unreadable state ends the wait too: repeating the query would not improve it.
  */
 function waitLoop(backend: Backend, seconds: number): string {
-  const over =
-    backend === "process"
-      ? "completed\\ *|failed\\ *|cancelled\\ *|unknown*"
-      : [...TERMINAL_STATES, "unknown"]
-          .map((state) => `*\\ ${state}*`)
-          .join("|");
   return `end=$((SECONDS + ${Math.ceil(seconds)}))
+stop=" ${STOP_STATES.join(" ")} "
 while :; do
   line=$(status "$@")
-  case "$line" in ${over}) break ;; esac
+  # The same reading as isTerminalState: skip a leading job id, uppercase the word.
+  word=$(printf '%s\\n' "$line" | awk '{ if ($1 ~ /^[0-9]+$/) print toupper($2); else print toupper($1) }')
+  if [[ -n $word ]] && [[ $stop == *" $word "* ]]; then break; fi
   if ((SECONDS >= end)); then break; fi
   # Never sleep past the deadline: the queue is polled slowly, but a short wait stays short.
   left=$((end - SECONDS))
@@ -373,6 +377,26 @@ const TERMINAL_STATES = new Set([
   "TIMEOUT",
 ]);
 
+/** States that end a wait: the terminal set every caller shares, plus an unreadable one. */
+const STOP_STATES = [...TERMINAL_STATES, "UNKNOWN"];
+
+/**
+ * The state word of a status line: the job id is skipped, and a trailing colon from
+ * an error such as `unknown: Status request failed` is dropped.
+ */
+function stateWord(state: string): string {
+  const [word] = state
+    .trim()
+    .replace(/^\d+\s+/, "")
+    .split(/\s+/);
+  return (word ?? "").replace(/:$/, "").toUpperCase();
+}
+
+/** True for a terminal state and for an unreadable one: a wait gains nothing from either. */
+export function isFinishedState(state: string): boolean {
+  return stateWord(state) === "UNKNOWN" || isTerminalState(state);
+}
+
 /**
  * True only when the remote side confirmed that the job is over.
  * Anything unreadable (`unknown`, a failed query) is not finished, and neither is
@@ -380,12 +404,8 @@ const TERMINAL_STATES = new Set([
  */
 export function isTerminalState(state: string): boolean {
   // Slurm status lines start with the job id, and `sacct` appends "CANCELLED by 1234".
-  const [word] = state
-    .trim()
-    .replace(/^\d+\s+/, "")
-    .split(/\s+/);
-  if (!word) return false;
-  return TERMINAL_STATES.has(word.toUpperCase());
+  const word = stateWord(state);
+  return word !== "" && TERMINAL_STATES.has(word);
 }
 
 /** sshd rejects one argv string beyond 128 KiB, so keep batches well below it. */
@@ -613,6 +633,7 @@ export function registerJobs(
       control,
       host,
       `python3 -c ${shQuote(SCAN)} ${shQuote(id)}`,
+      // One directory listing per job on the host; a slow home directory is the only cost.
       { timeoutSeconds: 60, signal },
     );
     if (
@@ -781,6 +802,7 @@ export function registerJobs(
       control,
       plan.host,
       preflightCommand(plan),
+      // Two ssh logins plus a size scan that stops itself after 20 s.
       { timeoutSeconds: 90, signal, cwd: cwds.get(plan.host) },
     );
     if (
@@ -801,8 +823,9 @@ export function registerJobs(
     label: "Remote job",
     description:
       "Submit and track long-running jobs. Choose slurm explicitly for existing sbatch scripts " +
-      "(stdout/stderr routed to private job logs); process for detached Linux shell commands, run with bash -c " +
+      "(stdout/stderr routed to private job logs); process for detached shell commands, run with bash -c " +
       "(add `set -o pipefail` when an early stage of a pipeline must fail the job). No automatic fallback. " +
+      "Success or failure is the exit code; a pattern can match text from a warning, so do not decide a job failed from logs alone. " +
       "wait blocks until the job ends or the timeout passes. logs returns the newest lines, lines that match a pattern, " +
       "or with offset only what was written since an earlier call. " +
       "transfer copies a file or directory from host straight to another host with rsync, as a job on the source host: " +
@@ -816,7 +839,7 @@ export function registerJobs(
       "Use remote_job with backend process for remote work that can outlast one call (training, validation runs, large copies). Do not start it through remote with setsid, nohup or a trailing &, and do not track it by PID file.",
       "After remote_job submit, use remote_job wait instead of sleep followed by ps; read progress with remote_job logs, passing pattern to filter and the reported offset to get only new lines.",
       "When a remote_job command redirects its own output to a file, pass that path as log at submit so that remote_job logs reads it.",
-      "Use remote_job with action transfer to copy data between two remote hosts. Do not pipe tar through ssh, and do not route the data through this machine with remote_sync.",
+      "Use remote_job with action transfer to copy data between two remote hosts, and not tar piped through ssh. When the source host has no key for the destination, relay with remote_sync push and pull through this machine instead.",
     ],
     parameters: Type.Object({
       action: StringEnum(
@@ -1013,7 +1036,7 @@ export function registerJobs(
           // The remote loop ends by itself; the margin covers its last poll.
           validateTimeout(Math.ceil(seconds) + 30),
         );
-        if (!isTerminalState(text) && !/\bunknown\b/.test(text))
+        if (!isFinishedState(text))
           text += `\n[Still running after ${seconds}s. Call wait again; logs shows progress.]`;
       } else if (params.action === "logs") {
         const job = await find(params.id, params.host, signal);
@@ -1027,6 +1050,7 @@ export function registerJobs(
             pattern: params.pattern,
             offset: params.offset,
           },
+          // A pattern scans the whole file; without one only the tail is read.
           120,
         );
       } else if (params.action === "status" || params.action === "cancel") {

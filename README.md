@@ -17,7 +17,7 @@ The local machine needs `ssh` and, for `remote_sync`, `rsync` 3.0 or newer. macO
 - On timeout (default 120 s) or Esc, a remote Python 3.8+ supervisor sends TERM then KILL to the command's process group. If SSH cannot deliver the acknowledgement, the result says the remote state is unknown; the supervisor also enforces its own deadline. A host without `python3` exits with code 96 and an explicit prerequisite error rather than `ssh failed`.
 - If the main command exits but a background child keeps stdout or stderr open, the supervisor reports that condition after a short grace period instead of waiting for the deadline. Redirect detached processes or use `remote_job`.
 - `remote_sync(host, direction, local, remote, exclude?, mode?, dry_run?, timeout?)` runs `rsync -az --stats` over the same connection. It never deletes files. A relative remote path resolves against the remembered directory. The default timeout is 600 s and can be changed per call. Timeout and cancellation messages explain that partial files are kept and retrying resumes the transfer.
-  - `mode` says what an existing destination file means. `overwrite` (default) replaces a file whose size or modification time differs. `new_only` copies only files that are missing and leaves existing ones untouched. `checksum` compares file contents instead of size and time; it is slower and verifies every file.
+  - `mode` says what an existing destination file means. `overwrite` (default) replaces a file whose size or modification time differs, keeping partial files for the next attempt. `new_only` copies only files that are missing and leaves existing ones untouched; it keeps a partial file in `.pi-remote-partial` next to its target, so an interrupted file is never mistaken for a finished one and is completed on the next run. `checksum` compares file contents instead of size and time; it is slower and verifies every file.
   - `dry_run: true` lists what would be copied, one itemized line per file, and copies nothing.
 - `remote_job` submits long work with an explicit `slurm` or `process` backend. Use the returned UUID for `status`, `wait`, `logs`, or `cancel`. `forget` removes only local registration metadata; it does not cancel remote work. `forget` with `finished: true` removes every record the remote side confirmed is over, and keeps the rest.
 - `remote_job(action="transfer", host, to, source, dest, exclude?, mode?)` copies a file or directory from one remote host straight to another. See [Transfers between hosts](#transfers-between-hosts).
@@ -42,6 +42,8 @@ A `process` job runs its command with `bash -c`. The exit code of a pipeline is 
 
 `status` prints one line. For a `process` job it is `running elapsed=42s started=<UTC time>`, or `completed 0`, `failed <code>` or `cancelled <code>` followed by `elapsed=<n>s ended=<UTC time>`. Jobs submitted by a version before 0.5.0 report the bare state. `unknown` means the worker is gone and left no result.
 
+A `process` job has no timeout state: it runs until it ends or is cancelled, and `wait` only stops waiting. A `slurm` job reports the states of its queue. A `slurm` status line carries no run time.
+
 `wait(id, timeout?)` blocks until the job ends or the timeout passes (default 300 s) and then prints the status line. The polling runs on the remote host inside one SSH call. A timeout never stops the job; call `wait` again.
 
 `logs(id, lines?, pattern?, offset?)` reads the job's log on the remote host:
@@ -51,8 +53,10 @@ A `process` job runs its command with `bash -c`. The exit code of a pipeline is 
 - Every answer ends with `[<file>: <size> bytes; next offset <n>]`. Pass that number as `offset` to get only complete lines written since then, oldest first. A line that is still being written is not returned until it is complete.
 - A progress line that rewrites itself with carriage returns is shown in its latest state.
 - When the command redirects its own output, name that file as `log` at submit. `logs` then reads it first, and `output.log` only when it holds something.
+- An answer stops at about 40 000 characters, and a single line is cut at 2 000 characters, so that a log line cannot flood the reply. When the size limit, and not `lines`, ended the answer, the footer says `; cut at the size budget after <n> lines`. A line longer than 2 000 characters is marked `[line cut, <n> more characters]`.
+- `offset` reads the job's main log only: the file named as `log`, otherwise `output.log`. A slurm job's `error.log` is part of the answer only when no offset is given.
 
-A pattern matches text, not meaning: a warning that contains `RuntimeError` matches `RuntimeError`. A job should report failure through its exit code, which `status` and `wait` show.
+A pattern matches text, not meaning: a warning that contains `RuntimeError` matches `RuntimeError`. A job should report failure through its exit code, which `status` and `wait` show, and a task that must detect a failure in its own output should do that inside the job and exit non-zero.
 
 ### Jobs across machines
 
@@ -84,9 +88,9 @@ Before anything starts, a check runs on the source host. The transfer is refused
 
 The version of rsync on the destination is not checked; one older than 3.0 makes the job fail with the rsync error in its log.
 
-A refused transfer registers nothing and starts nothing. An accepted one reports the source size (before excludes) and the free space on the destination, and warns when the source is larger.
+A refused transfer registers nothing and starts nothing. An accepted one reports the source size (before excludes) and the free space on the destination, and warns when the source is larger. The size scan stops after 20 seconds; when it does not finish, the report says `source size: not measured` instead of keeping the submission waiting.
 
-`logs` with `lines: 3` shows the progress as a percentage of the whole copy. The log keeps one progress state every few seconds, not one per file. When rsync fails, the log gives its exit code and what that code means, says whether the destination still answers and how much space is free there, and notes that partial files were kept. Submit the same transfer again to resume.
+`logs` with `lines: 3` shows the progress as a percentage of the whole copy. The log keeps one progress state every few seconds, not one per file. During the copy that percentage and the byte count are the only progress available: the size of the destination directory and its free space are read before the copy starts and again after it fails, not while it runs. When rsync fails, the log gives its exit code and what that code means, says whether the destination still answers and how much space is free there, and notes that partial files were kept. Submit the same transfer again to resume.
 
 pi-remote does not create keys or accept host keys on your behalf. On a cluster whose nodes log in to each other by password only, a transfer needs a key on the source host first.
 
