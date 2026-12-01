@@ -35,6 +35,16 @@ export interface ExecResult {
   detached: boolean;
 }
 
+/** The command ran on the host and exited 0. */
+export function succeeded(result: ExecResult): boolean {
+  return (
+    result.exitCode === 0 &&
+    !result.timedOut &&
+    !result.aborted &&
+    !result.connectFailed
+  );
+}
+
 export class ControlDir {
   readonly dir: string;
 

@@ -22,6 +22,10 @@ The local machine needs `ssh` and, for `remote_sync`, `rsync` 3.0 or newer. macO
 - `remote_job` submits long work with an explicit `slurm` or `process` backend. Use the returned UUID for `status`, `wait`, `logs`, or `cancel`. `forget` removes only local registration metadata; it does not cancel remote work. `forget` with `finished: true` removes every record the remote side confirmed is over, and keeps the rest.
 - `remote_job(action="transfer", host, to, source, dest, exclude?, mode?)` copies a file or directory from one remote host straight to another. See [Transfers between hosts](#transfers-between-hosts).
 
+## Display
+
+Each tool draws its own row in the terminal, in the style of the built-in bash and codemode rows. The row shows the host and the command with bash syntax highlighting. Below it are the last 8 lines of output, one status line (`✓ exit 0 · <cwd>`, `✗ exit 1`, `✓ ok` for `remote_sync`, or the colored job state for `remote_job status` and `wait`), and `Elapsed`/`Took` timing. The elapsed time updates every second, also during a silent `remote_job wait`. The expand key (`ctrl+o` by default) shows the full command and output. Output colors and cursor movement from the remote side are removed, and a progress line that rewrites itself with carriage returns is shown in its latest state. These changes apply to the display only; the text the model reads does not change.
+
 ## Connections
 
 Each host gets its own ControlMaster socket in `~/.pi/agent/remote/<alias>`, separate from the `~/.ssh/ctrl-*` sockets used by terminals. A master exits after 30 minutes idle. Quitting one Pi session does not stop the shared master.

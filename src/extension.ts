@@ -13,6 +13,12 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { pruneCache, spillFile } from "./cache.ts";
 import { registerJobs } from "./jobs.ts";
+import {
+  remoteRenderers,
+  syncRenderers,
+  type RemoteDetails,
+  type SyncDetails,
+} from "./render.ts";
 import { findRsync, SYNC_MODES, type SyncMode } from "./rsync.ts";
 import {
   checkAlias,
@@ -23,6 +29,7 @@ import {
   CONTROL_PERSIST,
   ControlDir,
   remoteExec,
+  succeeded,
   type ExecResult,
 } from "./ssh.ts";
 
@@ -41,7 +48,11 @@ function spill(text: string): string {
   }
 }
 
-function formatResult(host: string, result: ExecResult): string {
+function formatResult(result: ExecResult): {
+  output: string;
+  notes: string[];
+  status: string;
+} {
   let body = result.stdout;
   if (result.stderr.trim())
     body += `${body && !body.endsWith("\n") ? "\n" : ""}[stderr]\n${result.stderr}`;
@@ -49,14 +60,20 @@ function formatResult(host: string, result: ExecResult): string {
     maxLines: DEFAULT_MAX_LINES,
     maxBytes: DEFAULT_MAX_BYTES,
   });
-  let text = truncation.content;
+  const notes: string[] = [];
   if (result.files.length || result.limited) {
-    text += `\n[Output truncated. ${result.limited ? "Cache limit reached; output not fully saved." : "Oversized streams cached."} ${result.files.join(", ")}]`;
+    notes.push(
+      `[Output truncated. ${result.limited ? "Cache limit reached; output not fully saved." : "Oversized streams cached."} ${result.files.join(", ")}]`,
+    );
   } else if (truncation.truncated) {
-    text += `\n\n[Showing last ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). Full output: ${spill(body)}]`;
+    notes.push(
+      `[Showing last ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). Full output: ${spill(body)}]`,
+    );
   }
   if (result.detached) {
-    text += `\n[Command exited while output streams were still open. A background process may still be running; redirect its stdin/stdout/stderr or use remote_job.]`;
+    notes.push(
+      `[Command exited while output streams were still open. A background process may still be running; redirect its stdin/stdout/stderr or use remote_job.]`,
+    );
   }
   const status = result.timedOut
     ? "timed out"
@@ -65,14 +82,17 @@ function formatResult(host: string, result: ExecResult): string {
       : result.connectFailed
         ? "ssh failed"
         : `exit ${result.exitCode}`;
-  const where = result.cwd ? ` · cwd ${result.cwd}` : "";
   const cancellation =
     result.timedOut || result.aborted
       ? result.stopAcknowledged
         ? "; remote cancellation acknowledged"
         : "; remote state unknown"
       : "";
-  return `${text}${text && !text.endsWith("\n") ? "\n" : ""}[${host}: ${status}${cancellation} · ${(result.durationMs / 1000).toFixed(1)}s${where}]`;
+  return {
+    output: truncation.content.replace(/\n$/, ""),
+    notes,
+    status: `${status}${cancellation}`,
+  };
 }
 
 /** Resolve rsync paths without losing rsync's meaningful trailing slash or remote ~ expansion. */
@@ -191,8 +211,11 @@ export function registerRemote(
         }),
       ),
     }),
+    ...remoteRenderers,
     async execute(_id, params, signal, onUpdate, ctx) {
       const host = checkAlias(params.host);
+      // Starts the row's live timer before the first output arrives.
+      onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });
       const rememberedCwd =
         params.cwd === undefined ? cwds.get(host) : undefined;
       let streamed = "";
@@ -242,23 +265,29 @@ export function registerRemote(
         remember(host, result.cwd);
       }
       publish(ctx);
-      let text = formatResult(host, result);
+      const { output, notes, status } = formatResult(result);
       if (clearedCwd)
-        text += `\n[Remembered cwd was unavailable and has been cleared: ${rememberedCwd}]`;
-      const failed =
-        result.connectFailed ||
-        result.timedOut ||
-        result.aborted ||
-        result.exitCode !== 0;
+        notes.push(
+          `[Remembered cwd was unavailable and has been cleared: ${rememberedCwd}]`,
+        );
+      const where = result.cwd ? ` · cwd ${result.cwd}` : "";
+      const text = [
+        ...(output ? [output] : []),
+        ...notes,
+        `[${host}: ${status} · ${(result.durationMs / 1000).toFixed(1)}s${where}]`,
+      ].join("\n");
+      const details: RemoteDetails = {
+        host,
+        exitCode: result.exitCode,
+        cwd: result.cwd,
+        detached: result.detached,
+        status,
+        notes,
+      };
       return {
         content: [{ type: "text", text }],
-        details: {
-          host,
-          exitCode: result.exitCode,
-          cwd: result.cwd,
-          detached: result.detached,
-        },
-        ...(failed ? { isError: true } : {}),
+        details,
+        ...(succeeded(result) ? {} : { isError: true }),
       };
     },
   });
@@ -306,11 +335,13 @@ export function registerRemote(
         }),
       ),
     }),
-    async execute(_id, params, signal, _onUpdate, ctx) {
+    ...syncRenderers,
+    async execute(_id, params, signal, onUpdate, ctx) {
       const host = checkAlias(params.host);
       const timeout = validateTimeout(params.timeout ?? SYNC_TIMEOUT_SECONDS);
       const mode = (params.mode ?? "overwrite") as SyncMode;
       if (!Object.hasOwn(SYNC_MODES, mode)) throw new Error("Invalid mode");
+      onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });
       const rsync = await findRsync();
       control.ensure();
       const { local, remoteSpec } = resolveSyncPaths(
@@ -420,6 +451,14 @@ export function registerRemote(
                 : output.timedOut
                   ? `timed out after ${timeout}s; partial files kept, retry to resume`
                   : `exit ${output.code ?? "unknown"}`;
+      const details: SyncDetails = {
+        host,
+        exitCode: output.code,
+        timedOut: output.timedOut,
+        aborted: output.aborted,
+        overLimit: output.overLimit,
+        status,
+      };
       return {
         content: [
           {
@@ -427,13 +466,7 @@ export function registerRemote(
             text: `${syncText}\n[rsync ${params.direction} ${host}: ${status}]`.trim(),
           },
         ],
-        details: {
-          host,
-          exitCode: output.code,
-          timedOut: output.timedOut,
-          aborted: output.aborted,
-          overLimit: output.overLimit,
-        },
+        details,
         ...(output.code === 0 || vanished ? {} : { isError: true }),
       };
     },

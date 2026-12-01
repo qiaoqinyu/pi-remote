@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- `remote`, `remote_sync` and `remote_job` draw their own terminal rows: the
+  host, the bash-highlighted command, the last lines of output, a colored
+  status line and a live `Elapsed`/`Took` timer. The expand key shows the full
+  command and output. The text the model reads is unchanged.
+
+### Changed
+
+- The notes after `remote` output (truncation, detached streams, cleared cwd)
+  now come before the final `[host: status]` line, one per line.
+
 ### Fixed
 
 - `remote_sync` reported a filled 4 MB output buffer as a timeout on a dry run

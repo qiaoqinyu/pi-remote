@@ -12,7 +12,8 @@ import { join } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { ControlDir, remoteExec } from "./ssh.ts";
+import { ControlDir, remoteExec, succeeded } from "./ssh.ts";
+import { jobRenderers, type JobDetails, type JobState } from "./render.ts";
 import { checkAlias, remotePath, shQuote, validateTimeout } from "./script.ts";
 import { SYNC_MODES, type SyncMode } from "./rsync.ts";
 import {
@@ -438,6 +439,14 @@ export function isTerminalState(state: string): boolean {
   return word !== "" && TERMINAL_STATES.has(word);
 }
 
+/** How the renderer colors a status line. */
+export function jobState(state: string): JobState {
+  const word = stateWord(state);
+  if (word === "COMPLETED") return "completed";
+  if (isTerminalState(state)) return "failed";
+  return word === "UNKNOWN" || word === "" ? "unknown" : "active";
+}
+
 /** sshd rejects one argv string beyond 128 KiB, so keep batches well below it. */
 const STATUS_BATCH_BYTES = 32 * 1024;
 
@@ -599,12 +608,7 @@ export function registerJobs(
         cwd: action === "submit" ? cwds.get(job.host) : undefined,
       },
     );
-    if (
-      result.exitCode !== 0 ||
-      result.timedOut ||
-      result.aborted ||
-      result.connectFailed
-    ) {
+    if (!succeeded(result)) {
       throw new Error(
         result.stderr.trim() ||
           `Request failed (${result.exitCode}); remote state unknown`,
@@ -625,12 +629,7 @@ export function registerJobs(
         timeoutSeconds: Math.min(300, 30 + batch.length * 10),
         signal,
       });
-      if (
-        result.exitCode !== 0 ||
-        result.timedOut ||
-        result.aborted ||
-        result.connectFailed
-      ) {
+      if (!succeeded(result)) {
         throw new Error(
           result.stderr.trim() || `Status request failed (${result.exitCode})`,
         );
@@ -680,12 +679,7 @@ export function registerJobs(
       // One directory listing per job on the host; a slow home directory is the only cost.
       { timeoutSeconds: 60, signal },
     );
-    if (
-      result.exitCode !== 0 ||
-      result.timedOut ||
-      result.aborted ||
-      result.connectFailed
-    ) {
+    if (!succeeded(result)) {
       throw new Error(
         result.stderr.trim() ||
           `Could not list the jobs on ${host} (${result.exitCode})`,
@@ -849,12 +843,7 @@ export function registerJobs(
       // Two ssh logins plus a size scan that stops itself after 20 s.
       { timeoutSeconds: 90, signal, cwd: cwds.get(plan.host) },
     );
-    if (
-      result.exitCode !== 0 ||
-      result.timedOut ||
-      result.aborted ||
-      result.connectFailed
-    ) {
+    if (!succeeded(result)) {
       throw new Error(
         `Transfer not started. ${result.stderr.trim() || `The check on ${plan.host} failed (${result.timedOut ? "timed out" : result.exitCode})`}`,
       );
@@ -1002,7 +991,10 @@ export function registerJobs(
         }),
       ),
     }),
-    async execute(_id, params, signal) {
+    ...jobRenderers,
+    async execute(_id, params, signal, onUpdate) {
+      // Starts the row's live timer; wait and transfer can run for minutes without output.
+      onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });
       let text: string;
       if (params.action === "list") {
         text = await list(
@@ -1103,7 +1095,11 @@ export function registerJobs(
       } else {
         throw new Error("Unsupported job action");
       }
-      return { content: [{ type: "text", text }], details: {} };
+      const details: JobDetails =
+        params.action === "status" || params.action === "wait"
+          ? { state: jobState(text) }
+          : {};
+      return { content: [{ type: "text", text }], details };
     },
   });
   return list;
