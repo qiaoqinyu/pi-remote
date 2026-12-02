@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { findRsync } from "../src/rsync.ts";
+import {
+  findRsync,
+  parseRsyncStats,
+  rsyncVersion,
+  supportsInfoProgress,
+} from "../src/rsync.ts";
 
 /** What macOS ships as /usr/bin/rsync. */
 const OPENRSYNC =
@@ -59,6 +64,49 @@ test("findRsync names the rejected binaries when none is new enough", async () =
       findRsync(join(dir, "empty"), []),
       /rsync is not installed on this machine/,
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the stats block is read as files and bytes, without the thousand separators", () => {
+  const text = [
+    "Number of files: 15 (reg: 14, dir: 1)",
+    "Number of regular files transferred: 1,234",
+    "Total file size: 2,048 bytes",
+    "Total bytes sent: 1,048,576",
+    "Total bytes received: 512",
+  ].join("\n");
+  assert.deepEqual(parseRsyncStats(text), {
+    files: 1234,
+    sent: 1048576,
+    received: 512,
+  });
+  // A field the installed rsync did not print stays unknown instead of becoming 0.
+  assert.deepEqual(parseRsyncStats("Number of files: 1"), {
+    files: undefined,
+    sent: undefined,
+    received: undefined,
+  });
+});
+
+test("only rsync 3.1 and newer gets the progress output flag", () => {
+  assert.equal(supportsInfoProgress("3.1.0"), true);
+  assert.equal(supportsInfoProgress("3.2.7"), true);
+  assert.equal(supportsInfoProgress("4.0.0"), true);
+  assert.equal(supportsInfoProgress("3.0.9"), false);
+  assert.equal(supportsInfoProgress("2.6.9"), false);
+  assert.equal(supportsInfoProgress(undefined), false);
+});
+
+test("rsyncVersion reports the version of a binary once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-rsync-version-"));
+  try {
+    const path = fakeRsync(join(dir, "bin"), MODERN);
+    assert.equal(await rsyncVersion(path), "3.2.7");
+    // The probe is cached; replacing the binary does not change the answer.
+    writeFileSync(path, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    assert.equal(await rsyncVersion(path), "3.2.7");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

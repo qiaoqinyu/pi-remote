@@ -62,7 +62,16 @@ export class CacheFile {
   private size = 0;
   limited = false;
   constructor(dir = root()) {
+    // Pruning walks the directory; only a full slot table needs it, because that is
+    // the only case where a crash leftover can stand in the way of a new file.
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (this.reserve(dir)) return;
     pruneCache(dir);
+    if (!this.reserve(dir)) this.limited = true;
+  }
+
+  /** Take the first free slot; false when every slot is held by a live file. */
+  private reserve(dir: string): boolean {
     for (let i = 0; i < slots; i++) {
       const slot = join(dir, `slot-${i}`);
       try {
@@ -76,13 +85,15 @@ export class CacheFile {
         linkSync(slot, this.path);
       } catch (e) {
         closeSync(this.fd);
+        this.fd = undefined;
         unlinkSync(slot);
         throw e;
       }
-      return;
+      return true;
     }
-    this.limited = true;
+    return false;
   }
+
   write(chunk: Buffer) {
     const count = Math.min(chunk.length, limit - this.size);
     if (this.fd === undefined) return;
@@ -92,8 +103,11 @@ export class CacheFile {
       offset += writeSync(this.fd, chunk, offset, count - offset);
     this.size += count;
   }
+  /** Idempotent: a second close must not close an fd number that another file now owns. */
   close() {
-    if (this.fd !== undefined) closeSync(this.fd);
+    if (this.fd === undefined) return;
+    closeSync(this.fd);
+    this.fd = undefined;
   }
 }
 

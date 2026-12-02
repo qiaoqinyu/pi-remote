@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -38,22 +38,76 @@ test("supervisor reports a background child holding pipes instead of timing out"
   const closed = once(child, "close");
   let out = "",
     err = "";
+  // What matters is when the marker arrives, not when the last inherited pipe closes:
+  // the background child keeps that pipe open past the grace period by design.
+  let detachedAt: number | undefined;
   child.stdout.on("data", (data) => {
     out += data;
   });
   child.stderr.on("data", (data) => {
     err += data;
+    if (detachedAt === undefined && err.includes(`${script.nonce} DETACHED`))
+      detachedAt = Date.now();
   });
   assert.equal((await closed)[0], 0);
   assert.equal(out, "main\n");
   assert.ok(parseStderr(err, script.nonce).detached);
-  assert.ok(Date.now() - started < 1900);
+  assert.ok(detachedAt !== undefined, "no DETACHED marker");
+  // The grace is one second; the deadline is eight. A loaded machine may add start-up
+  // time, but the marker must never wait for the deadline.
+  assert.ok(detachedAt - started < 4000, `${detachedAt - started}ms`);
+});
+
+test("a command with no background child returns at once and reports no detachment", () => {
+  const script = buildRemoteCommand("echo fast");
+  const started = Date.now();
+  const stdout = execFileSync("sh", ["-c", script.remoteCommand], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  assert.equal(stdout, "fast\n");
+  // The supervisor wakes on SIGCHLD and on the forward threads, so a fast command
+  // does not wait for a poll interval.
+  assert.ok(Date.now() - started < 1000, `${Date.now() - started}ms`);
 });
 
 test("capture text never starts on a partial UTF-8 sequence", () => {
   const capture = new Capture();
-  capture.tail = Buffer.from("汉").subarray(1);
+  capture.add(Buffer.from("汉").subarray(1));
   assert.equal(capture.text, "");
+});
+
+test("spilling to a cache file keeps the buffered tail in memory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-cache-tail-"));
+  try {
+    const capture = new Capture(dir);
+    capture.add(Buffer.alloc(49 * 1024, 65));
+    // Crossing the byte limit must not drop the 49 KiB already buffered.
+    capture.add(Buffer.alloc(2 * 1024, 66));
+    assert.equal(capture.tail.length, 51200);
+    assert.equal(capture.text.slice(-2048), "B".repeat(2048));
+    assert.ok(capture.text.startsWith("A"));
+    capture.close();
+    assert.ok(capture.file);
+    assert.equal(readFileSync(capture.file).length, 51 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("crossing the line limit keeps the newest lines in memory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-cache-lines-"));
+  try {
+    const capture = new Capture(dir);
+    for (let i = 0; i < 1999; i++) capture.add(Buffer.from(`line-${i}\n`));
+    capture.add(Buffer.from("last-a\nlast-b\n"));
+    const text = capture.text;
+    assert.ok(text.includes("line-1998\n"), "the buffered lines were dropped");
+    assert.ok(text.endsWith("last-b\n"));
+    capture.close();
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 });
 
 test("capture saves complete output while retaining only a bounded tail", () => {

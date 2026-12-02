@@ -9,6 +9,24 @@ export interface Destination {
   port: number;
 }
 
+/**
+ * A destination may be an SSH config alias, `user@host`, or a raw address with a
+ * port. It is not a local socket file name, so the alias rules (a 64-byte limit,
+ * no `:`) do not apply. Whitespace, control characters and a leading `-` would
+ * still break the hop command or be read as an option; `ssh -G` validates the rest.
+ */
+export function checkDestination(to: string): string {
+  if (
+    !to ||
+    to.startsWith("-") ||
+    /[\s\x00-\x1f\x7f]/u.test(to) ||
+    to.length > 1024
+  ) {
+    throw new Error(`Invalid transfer destination: ${JSON.stringify(to)}`);
+  }
+  return to;
+}
+
 export interface TransferPlan {
   /** Alias of the source host, for messages only. */
   host: string;
@@ -73,7 +91,11 @@ function login(target: Destination): string {
   return `${target.user}@${target.hostname}`;
 }
 
-/** The ssh command the source host uses for the destination; never asks a question. */
+/**
+ * The ssh command the source host uses for the destination; never asks a question.
+ * rsync splits `-e` on whitespace and execs the first word, so this must start with
+ * the program itself. The enclosing script exports LC_ALL for the locale.
+ */
 function hop(target: Destination): string {
   return `ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p ${target.port}`;
 }
@@ -101,6 +123,8 @@ export function preflightCommand(plan: TransferPlan): string {
   // rsync creates the last directory of the destination path, and no more than that.
   const probe = `command -v rsync >/dev/null 2>&1 || echo NO_RSYNC; parent=$(dirname -- ${shQuote(dest)}); test -d "$parent" || echo "NO_PARENT $parent"; ${freeSpaceProbe(dest)}`;
   return `set -uo pipefail
+# The error branches below match ssh and rsync text, so keep the locale fixed.
+export LC_ALL=C
 host=${shQuote(plan.host)}
 target=${shQuote(target)}
 src=${remotePath(plan.source)}
@@ -226,11 +250,15 @@ export function transferCommand(plan: TransferPlan): string {
     shQuote(`${plan.target.user}@${address}:${dest}`),
   ];
   return `set -uo pipefail
+# rsync -e execs its argv directly, so the locale is set here for ssh and rsync.
+export LC_ALL=C
 src=${remotePath(plan.source)}
 echo "[transfer] $src -> "${shQuote(`${target}:${plan.dest}`)}
 rsync ${args.join(" ")} 2>&1 | python3 -c ${shQuote(THROTTLE)}
 rc=\${PIPESTATUS[0]}
 if ((rc == 0)); then echo "[transfer] complete"; exit 0; fi
+# Exit 24 means source files vanished mid-run; the rest was copied, as in remote_sync.
+if ((rc == 24)); then echo "[transfer] complete; rsync exit 24: some source files disappeared while the copy ran"; exit 0; fi
 ${EXIT_REASONS}
 echo "[transfer] rsync exit $rc: $why"
 # stderr is kept apart: ssh may print a banner there, and it must not reach the arithmetic.

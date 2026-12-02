@@ -23,7 +23,9 @@ export class Capture {
   }
   private dir?: string;
   private keepLine?: (line: string) => boolean;
-  tail = Buffer.alloc(0);
+  /** The newest bytes, as the chunks that arrived; trimming one does not copy the rest. */
+  private chunks: Buffer[] = [];
+  private size = 0;
   private cache?: CacheFile;
   private pending: Buffer = Buffer.alloc(0);
   get file() {
@@ -34,30 +36,50 @@ export class Capture {
   }
   private lines = 1;
 
+  /** The bounded tail, joined once per read instead of on every chunk. */
+  get tail(): Buffer {
+    return this.chunks.length === 1
+      ? this.chunks[0]!
+      : Buffer.concat(this.chunks);
+  }
+
   /** Decode the bounded tail without starting in the middle of a UTF-8 sequence. */
   get text(): string {
+    const tail = this.tail;
     let start = 0;
-    while (
-      start < Math.min(4, this.tail.length) &&
-      (this.tail[start] & 0xc0) === 0x80
-    )
+    while (start < Math.min(4, tail.length) && (tail[start]! & 0xc0) === 0x80)
       start++;
-    return this.tail.subarray(start).toString("utf8");
+    return tail.subarray(start).toString("utf8");
   }
 
   add(chunk: Buffer) {
     if (!this.cache) {
       for (const byte of chunk) if (byte === 10) this.lines++;
       if (
-        this.tail.length + chunk.length > DEFAULT_MAX_BYTES ||
+        this.size + chunk.length > DEFAULT_MAX_BYTES ||
         this.lines > DEFAULT_MAX_LINES
       ) {
         this.cache = new CacheFile(this.dir);
-        this.spool(this.tail);
+        for (const buffered of this.chunks) this.spool(buffered);
       }
     }
     this.spool(chunk);
-    this.tail = Buffer.concat([this.tail, chunk]).subarray(-DEFAULT_MAX_BYTES);
+    if (chunk.length) {
+      this.chunks.push(chunk);
+      this.size += chunk.length;
+    }
+    // Drop whole chunks first, then trim the front of the one that straddles the limit.
+    while (this.size > DEFAULT_MAX_BYTES) {
+      const first = this.chunks[0]!;
+      const excess = this.size - DEFAULT_MAX_BYTES;
+      if (first.length <= excess) {
+        this.chunks.shift();
+        this.size -= first.length;
+      } else {
+        this.chunks[0] = first.subarray(excess);
+        this.size -= excess;
+      }
+    }
   }
 
   /** Write to the cache, dropping marker lines when a filter is configured. */

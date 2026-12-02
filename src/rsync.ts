@@ -41,6 +41,45 @@ function probe(path: string): Promise<string | undefined> {
 }
 
 const found = new Map<string, string>();
+/** Versions already reported by a probe, so a second question costs no process. */
+const versions = new Map<string, string | undefined>();
+
+/** The version of one rsync binary, or undefined when it does not answer. */
+export function rsyncVersion(path: string): Promise<string | undefined> {
+  // has(), not get(): a binary that did not answer is cached as undefined too.
+  if (versions.has(path)) return Promise.resolve(versions.get(path));
+  return probe(path).then((version) => {
+    versions.set(path, version);
+    return version;
+  });
+}
+
+/** `--info=progress2` exists from rsync 3.1; older binaries still copy with `--stats`. */
+export function supportsInfoProgress(version: string | undefined): boolean {
+  if (!version) return false;
+  const [major = 0, minor = 0] = version.split(".").map(Number);
+  return major > 3 || (major === 3 && minor >= 1);
+}
+
+/**
+ * The numbers of an rsync `--stats` block, in files and bytes. Fields the
+ * installed rsync did not print are left out, so the caller can tell unknown apart.
+ */
+export function parseRsyncStats(text: string): {
+  files?: number;
+  sent?: number;
+  received?: number;
+} {
+  const number = (label: string): number | undefined => {
+    const match = new RegExp(`^${label}:\\s*([\\d,]+)`, "m").exec(text);
+    return match ? Number(match[1]!.replaceAll(",", "")) : undefined;
+  };
+  return {
+    files: number("Number of regular files transferred"),
+    sent: number("Total bytes sent"),
+    received: number("Total bytes received"),
+  };
+}
 
 /**
  * Path of the first rsync that is new enough, searching PATH and then the usual
@@ -65,6 +104,7 @@ export async function findRsync(
   for (const path of candidates) {
     if (!existsSync(path)) continue;
     const version = await probe(path);
+    versions.set(path, version);
     if (version && Number(version.split(".")[0]) >= MIN_MAJOR) {
       found.set(key, path);
       return path;

@@ -2,26 +2,41 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
-  existsSync,
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
+import { KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+import { Check } from "typebox/schema";
 import { registerRemote, resolveSyncPaths } from "../src/extension.ts";
+
+// Output cache slots live under the agent dir. Keep this run's spooled files in a
+// directory of their own, so a full real cache cannot make a spool test fail.
+const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-cache-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+after(() => rmSync(agentDir, { recursive: true, force: true }));
 
 interface Tool {
   name: string;
+  promptSnippet?: string;
+  outputSchema?: unknown;
+  annotations?: unknown;
   parameters: { required?: string[] };
-  execute: (
-    ...args: unknown[]
-  ) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+  execute: (...args: unknown[]) => Promise<{
+    content: Array<{ text: string }>;
+    details?: unknown;
+    structuredContent?: unknown;
+    isError?: boolean;
+  }>;
 }
 interface Command {
   handler: (args: string, ctx: unknown) => Promise<void>;
@@ -106,6 +121,12 @@ test("registers remote, remote_sync, remote_job and /remote", () => {
       "command",
       "host",
     ]);
+    // A tool without a snippet is left out of the system prompt's Available tools.
+    for (const name of ["remote", "remote_sync", "remote_job"])
+      assert.ok(
+        t.tools.get(name)!.promptSnippet,
+        `${name} has no promptSnippet`,
+      );
     assert.ok(t.commands.has("remote"));
     assert.deepEqual(
       t.commands
@@ -248,12 +269,13 @@ test("remote_sync maps a remembered root cwd without a double slash", () => {
   );
 });
 
-test("remote_sync reports a filled output buffer as such, not as a timeout", async () => {
+test("remote_sync spools output larger than any fixed buffer instead of killing rsync", async () => {
   const t = setup();
   const oldPath = process.env.PATH;
   try {
     const bin = join(t.dir, "bin");
     mkdirSync(bin, { recursive: true });
+    // 5 MB is well past the old 4 MB execFile buffer; the copy must still succeed.
     writeFileSync(
       join(bin, "rsync"),
       `#!/bin/sh\n${RSYNC_VERSION_STUB}\nexec python3 -c 'import sys; sys.stdout.write("x" * 5000000)'\n`,
@@ -273,12 +295,13 @@ test("remote_sync reports a filled output buffer as such, not as a timeout", asy
       undefined,
       t.ctx,
     );
-    assert.equal(result.isError, true);
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /Full output: \//);
+    assert.match(result.content[0].text, /^x{1000}/);
     assert.match(
       result.content[0].text,
-      /output exceeded the 4 MB buffer; nothing was copied/,
+      /\[rsync push h1: dry run; nothing was copied\]/,
     );
-    assert.doesNotMatch(result.content[0].text, /timed out/);
   } finally {
     process.env.PATH = oldPath;
     t.cleanup();
@@ -510,16 +533,99 @@ test("remote keeps a remembered cwd when a command resets traps and exits 97", a
   }
 });
 
+test("remote_job submit clears a stale remembered cwd and drops the unstarted record", async () => {
+  const t = setup();
+  try {
+    const gone = join(t.dir, "gone-dir");
+    mkdirSync(gone);
+    await withLocalSsh(t, () =>
+      t.tools
+        .get("remote")!
+        .execute(
+          "id",
+          { host: "h1", command: "pwd", cwd: gone },
+          undefined,
+          undefined,
+          t.ctx,
+        ),
+    );
+    rmSync(gone, { recursive: true, force: true });
+    await assert.rejects(
+      withLocalSsh(t, () =>
+        t.tools.get("remote_job")!.execute(
+          "id",
+          {
+            action: "submit",
+            host: "h1",
+            backend: "process",
+            name: "never-started",
+            input: "echo hi",
+          },
+          undefined,
+          undefined,
+          t.ctx,
+        ),
+      ),
+      /remembered working directory[\s\S]*no longer exists and has been cleared[\s\S]*job was not submitted/,
+    );
+    assert.deepEqual(
+      t.entries.filter((entry) => entry.customType === "remote-cwd").at(-1)
+        ?.data,
+      { host: "h1", cwd: null },
+    );
+    // A record for a process that never started would point at nothing.
+    assert.deepEqual(readdirSync(join(t.dir, "remote-jobs")), []);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("remote_job submit removes its local record when the host never started the job", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "ssh"),
+      "#!/bin/bash\nprintf '%s\\n' 'ssh: connect to host h1 port 22: Connection refused' >&2\nexit 255\n",
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    await assert.rejects(
+      t.tools.get("remote_job")!.execute(
+        "id",
+        {
+          action: "submit",
+          host: "h1",
+          backend: "process",
+          name: "unreachable",
+          input: "echo hi",
+        },
+        undefined,
+        undefined,
+        t.ctx,
+      ),
+      /Could not reach h1[\s\S]*local record was removed/,
+    );
+    assert.deepEqual(readdirSync(join(t.dir, "remote-jobs")), []);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
 test("remote_sync works with an rsync that rejects modern options", async () => {
   const t = setup();
   const oldPath = process.env.PATH;
   try {
     const bin = join(t.dir, "bin");
     mkdirSync(bin);
+    // 3.0 has -s but not --info, so the progress flag must not be passed to it.
     writeFileSync(
       join(bin, "rsync"),
       `#!/bin/bash
-${RSYNC_VERSION_STUB}
+if [ "$1" = --version ]; then echo "rsync  version 3.0.9  protocol version 30"; exit 0; fi
 for arg in "$@"; do
   case $arg in
     --info*|--protect-args*) echo "rsync: $arg: unknown option" >&2; exit 1 ;;
@@ -587,6 +693,45 @@ test("remote and remote_sync reject the same invalid timeouts", async () => {
   }
 });
 
+test("remote_sync streams rsync output before the copy ends", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "rsync"),
+      `#!/bin/bash
+${RSYNC_VERSION_STUB}
+echo "sending incremental file list"
+sleep 0.3
+echo "sent 1 file"
+`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const previews: string[] = [];
+    await t.tools
+      .get("remote_sync")!
+      .execute(
+        "id",
+        { host: "h1", direction: "push", local: "src/", remote: "/d" },
+        undefined,
+        (update: { content: Array<{ text: string }> }) =>
+          previews.push(update.content[0].text),
+        t.ctx,
+      );
+    // The first line reached the row before rsync printed the second one.
+    assert.ok(
+      previews.some((text) => text.includes("sending incremental file list")),
+      previews.join("\n"),
+    );
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
 test("remote_job list still works when many jobs are registered", async () => {
   const t = setup();
   try {
@@ -613,7 +758,7 @@ test("remote_job list still works when many jobs are registered", async () => {
     // limit would instead report the encode error once per host.
     const queried = text
       .split("\n")
-      .filter((line) => line.endsWith("unknown: status command exited 1"));
+      .filter((line) => line.endsWith(" unknown"));
     assert.equal(queried.length, 200);
   } finally {
     t.cleanup();
@@ -679,6 +824,63 @@ test("remote explains a missing ssh binary instead of reporting a spawn error", 
   }
 });
 
+test("remote labels only stream switches, never a plain stdout call", async () => {
+  const t = setup();
+  try {
+    const collect = async (command: string) => {
+      const previews: string[] = [];
+      const details: unknown[] = [];
+      await withLocalSsh(t, () =>
+        t.tools.get("remote")!.execute(
+          "id",
+          { host: "h1", command },
+          undefined,
+          (update: { content: Array<{ text: string }>; details?: unknown }) => {
+            previews.push(update.content[0].text);
+            details.push(update.details);
+          },
+          t.ctx,
+        ),
+      );
+      return { text: previews.join("\n"), details };
+    };
+    // A command that writes only to stdout carries no stream labels at all.
+    const plain = await collect("echo one; sleep 0.15; echo two");
+    assert.doesNotMatch(plain.text, /\[stdout\]|\[stderr\]/);
+    // The row knows where the call runs before the wrapper reports its cwd.
+    assert.deepEqual((plain.details[0] as { cwd?: string }).cwd, undefined);
+
+    // Each switch between the two streams is marked, so the style can follow it.
+    const mixed = await collect("echo out; echo err >&2; sleep 0.2; echo more");
+    assert.match(mixed.text, /\[stderr\]\n/);
+    assert.match(mixed.text, /\[stdout\]\n/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("a remote call with an explicit cwd shows it in the first update", async () => {
+  const t = setup();
+  try {
+    const details: Array<{ cwd?: string }> = [];
+    await withLocalSsh(t, () =>
+      t.tools
+        .get("remote")!
+        .execute(
+          "id",
+          { host: "h1", command: "pwd", cwd: t.dir },
+          undefined,
+          (update: { details?: { cwd?: string } }) =>
+            details.push(update.details ?? {}),
+          t.ctx,
+        ),
+    );
+    assert.equal(details[0]?.cwd, t.dir);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("remote throttles preview updates and still shows the final output", async () => {
   const t = setup();
   try {
@@ -721,14 +923,15 @@ function jobWorld(t: ReturnType<typeof setup>) {
   writeFileSync(join(bin, "ssh"), '#!/bin/bash\nexec sh -c "${!#}"\n', {
     mode: 0o700,
   });
+  // The batched status call asks for every id at once; answer in its %i %T / -P format.
   writeFileSync(
     join(bin, "squeue"),
-    '#!/bin/bash\ncase "$*" in *22222*) printf "RUNNING\\n" ;; *) exit 1 ;; esac\n',
+    '#!/bin/bash\nprintf "%s\\n" "$*" >>"$HOME/squeue.calls"\ncase "$*" in *22222*) printf "22222 RUNNING\\n" ;; *) exit 1 ;; esac\n',
     { mode: 0o700 },
   );
   writeFileSync(
     join(bin, "sacct"),
-    '#!/bin/bash\ncase "$*" in *12345*) printf "COMPLETED\\n" ;; *) exit 1 ;; esac\n',
+    '#!/bin/bash\nprintf "%s\\n" "$*" >>"$HOME/sacct.calls"\ncase "$*" in *12345*) printf "12345|COMPLETED\\n" ;; *) exit 1 ;; esac\n',
     { mode: 0o700 },
   );
 
@@ -807,6 +1010,118 @@ test("remote_job marks jobs the remote side confirmed as finished", async () => 
   }
 });
 
+test("remote_job wait sends the job name and host while it blocks", async () => {
+  const host = fakeHost();
+  const t = setup();
+  try {
+    const submitted = await host.run(() =>
+      t.tools.get("remote_job")!.execute(
+        "id",
+        {
+          action: "submit",
+          host: "h1",
+          backend: "process",
+          name: "sleeper",
+          input: "sleep 0.4",
+        },
+        undefined,
+        undefined,
+        t.ctx,
+      ),
+    );
+    const id = UUID.exec(submitted.content[0].text)![0];
+    const details: Array<Record<string, unknown>> = [];
+    await host.run(() =>
+      t.tools
+        .get("remote_job")!
+        .execute(
+          "id",
+          { action: "wait", id },
+          undefined,
+          (update: { details?: Record<string, unknown> }) =>
+            details.push(update.details ?? {}),
+          t.ctx,
+        ),
+    );
+    assert.ok(
+      details.some(
+        (detail) =>
+          detail.action === "wait" &&
+          detail.name === "sleeper" &&
+          detail.host === "h1",
+      ),
+      `no named wait update: ${JSON.stringify(details)}`,
+    );
+  } finally {
+    t.cleanup();
+    host.cleanup();
+  }
+});
+
+test("a host's job states cost one squeue and one sacct call", async () => {
+  const t = setup();
+  try {
+    const world = jobWorld(t);
+    await world.run(() =>
+      t.tools
+        .get("remote_job")!
+        .execute("id", { action: "list" }, undefined, undefined, t.ctx),
+    );
+    const squeue = readFileSync(join(t.dir, "home", "squeue.calls"), "utf8")
+      .trim()
+      .split("\n");
+    assert.equal(squeue.length, 1);
+    // Both ids in the one call, sorted, in squeue's %i %T format.
+    assert.match(squeue[0]!, /-h -j 12345,22222 -o %i %T/);
+    const sacct = readFileSync(join(t.dir, "home", "sacct.calls"), "utf8")
+      .trim()
+      .split("\n");
+    // Only the id squeue did not know is asked a second time.
+    assert.equal(sacct.length, 1);
+    assert.match(sacct[0]!, /-Xnj 12345 /);
+    assert.doesNotMatch(sacct[0]!, /22222/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("the batched status reads a running process job from its worker", async () => {
+  const host = fakeHost();
+  const t = setup();
+  try {
+    const run = (params: Record<string, unknown>) =>
+      host.run(() =>
+        t.tools
+          .get("remote_job")!
+          .execute("id", params, undefined, undefined, t.ctx),
+      );
+    const submitted = await run({
+      action: "submit",
+      host: "h1",
+      backend: "process",
+      name: "slow",
+      input: "sleep 5",
+    });
+    const id = UUID.exec(submitted.content[0].text)![0];
+    const listed = await run({ action: "list" });
+    assert.match(
+      listed.content[0].text,
+      new RegExp(
+        `${id}  slow  h1  process  running elapsed=\\d+s started=\\S+Z`,
+      ),
+    );
+    const row = (
+      listed.details as { jobs: Array<{ id: string; kind: string }> }
+    ).jobs.find((job) => job.id === id)!;
+    assert.equal(row.kind, "active");
+    await run({ action: "cancel", id });
+    await run({ action: "wait", id, timeout: 30 });
+  } finally {
+    t.cleanup();
+    host.cleanup();
+  }
+});
+
 test("remote_job forget finished removes only confirmed terminal records", async () => {
   const t = setup();
   try {
@@ -863,6 +1178,52 @@ test("remote_job forget keeps every record when the host cannot be reached", asy
   }
 });
 
+test("remote_job forget with host leaves records of other hosts alone", async () => {
+  const t = setup();
+  try {
+    const world = jobWorld(t);
+    const other = randomUUID();
+    writeFileSync(
+      join(t.dir, "remote-jobs", `${other}.json`),
+      JSON.stringify({
+        id: other,
+        host: "h2",
+        name: "other-host",
+        backend: "process",
+      }),
+    );
+    const otherDir = join(
+      t.dir,
+      "home",
+      ".local",
+      "state",
+      "pi-remote",
+      "jobs",
+      other,
+    );
+    mkdirSync(otherDir, { recursive: true });
+    writeFileSync(join(otherDir, "result"), "completed 0\n");
+
+    const forgotten = await world.run(() =>
+      t.tools
+        .get("remote_job")!
+        .execute(
+          "id",
+          { action: "forget", finished: true, host: "h1" },
+          undefined,
+          undefined,
+          t.ctx,
+        ),
+    );
+    assert.match(forgotten.content[0].text, /Removed 2 finished jobs/);
+    assert.equal(existsSync(world.recordPath(world.ids.processDone)), false);
+    assert.equal(existsSync(world.recordPath(world.ids.slurmDone)), false);
+    assert.equal(existsSync(join(t.dir, "remote-jobs", `${other}.json`)), true);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("remote_job forget rejects id together with finished", async () => {
   const t = setup();
   try {
@@ -912,6 +1273,174 @@ test("remote_sync passes over an old rsync and uses a newer one later in PATH", 
       );
     assert.equal(result.isError, undefined);
     assert.match(result.content[0].text, /sent by the newer rsync/);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("remote_sync parses the stats block and a dry run's changed paths for the card", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "rsync"),
+      `#!/bin/bash
+${RSYNC_VERSION_STUB}
+printf '>f+++++++++ a.txt\\n>f+++++++++ b.txt\\n'
+cat <<'EOF'
+Number of files: 3 (reg: 2, dir: 1)
+Number of regular files transferred: 2
+Total bytes sent: 2,048
+Total bytes received: 512
+EOF
+`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const result = await t.tools.get("remote_sync")!.execute(
+      "id",
+      {
+        host: "h1",
+        direction: "push",
+        local: "src/",
+        remote: "/d",
+        dry_run: true,
+        exclude: ["*.pyc", "__pycache__"],
+      },
+      undefined,
+      undefined,
+      t.ctx,
+    );
+    const details = result.details as {
+      stats?: { files?: number; sent?: number; received?: number };
+      changes?: string[];
+      changed?: number;
+      dryRun?: boolean;
+      excludes?: string[];
+    };
+    assert.equal(details.dryRun, true);
+    assert.equal(details.stats?.files, 2);
+    assert.equal(details.stats?.sent, 2048);
+    assert.equal(details.stats?.received, 512);
+    assert.deepEqual(details.changes, ["a.txt", "b.txt"]);
+    assert.equal(details.changed, 2);
+    assert.deepEqual(details.excludes, ["*.pyc", "__pycache__"]);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("a dry run that exits non-zero says so instead of claiming a timeout", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "rsync"),
+      `#!/bin/bash
+${RSYNC_VERSION_STUB}
+echo "rsync: read errors mapping a.bin"
+exit 23
+`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const result = await t.tools.get("remote_sync")!.execute(
+      "id",
+      {
+        host: "h1",
+        direction: "push",
+        local: "src/",
+        remote: "/d",
+        dry_run: true,
+      },
+      undefined,
+      undefined,
+      t.ctx,
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /\[rsync push h1: exit 23\]/);
+    assert.doesNotMatch(result.content[0].text, /timed out/);
+    // A returned failure still carries the fields a codemode script checks.
+    const structured = result.structuredContent as Record<string, unknown>;
+    assert.equal(structured.exit_code, 23);
+    assert.equal(structured.ok, false);
+    assert.equal(matchesSchema(t.tools.get("remote_sync")!, structured), true);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("a failed remote call does not report a cwd it never entered", async () => {
+  const t = setup();
+  try {
+    const result = await withLocalSsh(t, () =>
+      t.tools
+        .get("remote")!
+        .execute(
+          "id",
+          { host: "h1", command: "pwd", cwd: "/nonexistent-pi-remote-final" },
+          undefined,
+          undefined,
+          t.ctx,
+        ),
+    );
+    assert.equal(result.isError, true);
+    assert.equal((result.details as { cwd?: string }).cwd, undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("a squeue that prints rows and exits non-zero still reports the active job", async () => {
+  const host = fakeHost();
+  const t = setup();
+  try {
+    const id = randomUUID();
+    mkdirSync(join(t.dir, "remote-jobs"), { recursive: true });
+    writeFileSync(
+      join(t.dir, "remote-jobs", `${id}.json`),
+      JSON.stringify({ id, host: "h1", name: "mixed", backend: "slurm" }),
+    );
+    mkdirSync(host.jobDir(id), { recursive: true });
+    writeFileSync(join(host.jobDir(id), "slurm"), "12345\n");
+    // Some Slurm versions print the rows they know and exit 1 for the rest.
+    writeFileSync(
+      join(host.bin, "squeue"),
+      '#!/bin/bash\nprintf "12345 RUNNING\\n"\nexit 1\n',
+      { mode: 0o700 },
+    );
+    const listed = await jobTool(t, host)({ action: "list" });
+    assert.match(listed, /12345 RUNNING/);
+  } finally {
+    t.cleanup();
+    host.cleanup();
+  }
+});
+
+test("remote_sync adds progress output only for an rsync that supports it", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = recordingRsync(t);
+    process.env.PATH = `${bin}:${oldPath}`;
+    await t.tools
+      .get("remote_sync")!
+      .execute(
+        "id",
+        { host: "h1", direction: "push", local: "src/", remote: "/d" },
+        undefined,
+        undefined,
+        t.ctx,
+      );
+    const args = readFileSync(join(t.dir, "rsync.args"), "utf8").split("\n");
+    assert.ok(args.includes("--info=progress2"));
   } finally {
     process.env.PATH = oldPath;
     t.cleanup();
@@ -1195,7 +1724,9 @@ echo 'Number of files: 1'`,
     assert.ok(args.includes("--exclude=*.pyc"));
     // The source host logs in with its own key, directly: no ProxyJump of this machine.
     const shell = args[args.indexOf("-e") + 1];
+    // rsync -e execs its first word, so it must be ssh itself, not an assignment.
     assert.match(shell, /^ssh .*BatchMode=yes.* -p 2222$/);
+    assert.doesNotMatch(shell, /LC_ALL/);
     assert.doesNotMatch(shell, /jump/);
     assert.deepEqual(args.slice(-2), [
       `${world.source}/`,
@@ -1321,6 +1852,59 @@ test("transfer says at once when the source host has no key to log in with", asy
   }
 });
 
+test("a transfer whose source files vanish ends as a completed job", async () => {
+  const world = transferWorld("echo 'file has vanished: /tmp/x' >&2\nexit 24");
+  const t = setup();
+  try {
+    const job = jobTool(t, world.host);
+    const submitted = await job({
+      action: "transfer",
+      host: "h1",
+      to: "h2",
+      source: world.source,
+      dest: world.dest,
+    });
+    const id = UUID.exec(submitted)![0];
+    assert.match(await job({ action: "wait", id }), /^completed 0 /);
+    assert.match(
+      await job({ action: "logs", id }),
+      /\[transfer\] complete; rsync exit 24: some source files disappeared/,
+    );
+  } finally {
+    t.cleanup();
+    world.host.cleanup();
+  }
+});
+
+test("transfer accepts a user@IPv6 destination that is not a socket alias", async () => {
+  const world = transferWorld("exit 0");
+  const t = setup();
+  try {
+    const job = jobTool(t, world.host);
+    const submitted = await job({
+      action: "transfer",
+      host: "h1",
+      to: "root@2001:db8::1",
+      source: world.source,
+      dest: world.dest,
+    });
+    assert.match(submitted, /^Submitted transfer to root@2001:db8::1: /);
+    await assert.rejects(
+      job({
+        action: "transfer",
+        host: "h1",
+        to: "root@2001:db8::1 -oProxyCommand=x",
+        source: world.source,
+        dest: world.dest,
+      }),
+      /Invalid transfer destination/,
+    );
+  } finally {
+    t.cleanup();
+    world.host.cleanup();
+  }
+});
+
 test("a banner on stderr does not break the free-space reading after a failed transfer", async () => {
   const world = transferWorld(
     "echo 'rsync: [sender] read errors mapping a.bin' >&2\nexit 23",
@@ -1347,5 +1931,274 @@ test("a banner on stderr does not break the free-space reading after a failed tr
   } finally {
     t.cleanup();
     world.host.cleanup();
+  }
+});
+
+/** The output schema a tool declared must accept its own structuredContent. */
+function matchesSchema(tool: Tool, structured: unknown): boolean {
+  return Check(tool.outputSchema as never, structured);
+}
+
+test("remote returns structuredContent that matches its outputSchema", async () => {
+  const t = setup();
+  try {
+    const result = await withLocalSsh(t, () =>
+      t.tools
+        .get("remote")!
+        .execute(
+          "id",
+          { host: "h1", command: "echo hi" },
+          undefined,
+          undefined,
+          t.ctx,
+        ),
+    );
+    const structured = result.structuredContent as Record<string, unknown>;
+    assert.equal(structured.host, "h1");
+    assert.equal(structured.stdout, "hi\n");
+    assert.equal(structured.exit_code, 0);
+    assert.equal(structured.timed_out, false);
+    assert.equal(structured.detached, false);
+    assert.equal(typeof structured.cwd, "string");
+    const tool = t.tools.get("remote")!;
+    assert.equal(matchesSchema(tool, structured), true);
+    assert.deepEqual(tool.annotations, {
+      openWorldHint: true,
+      destructiveHint: true,
+    });
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("a failed remote call still carries structuredContent", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "ssh"),
+      "#!/bin/bash\nprintf '%s\\n' 'ssh: connect to host h1: Connection refused' >&2\nexit 255\n",
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const result = await t.tools
+      .get("remote")!
+      .execute(
+        "id",
+        { host: "h1", command: "true" },
+        undefined,
+        undefined,
+        t.ctx,
+      );
+    assert.equal(result.isError, true);
+    const structured = result.structuredContent as Record<string, unknown>;
+    assert.equal(structured.connect_failed, true);
+    assert.equal(structured.exit_code, 255);
+    assert.equal(matchesSchema(t.tools.get("remote")!, structured), true);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("remote_sync returns structuredContent with the stats and changed files", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "rsync"),
+      `#!/bin/bash
+${RSYNC_VERSION_STUB}
+printf '>f+++++++++ a.txt\\n>f+++++++++ b.txt\\n'
+cat <<'EOF'
+Number of files: 3 (reg: 2, dir: 1)
+Number of regular files transferred: 2
+Total bytes sent: 2,048
+Total bytes received: 512
+EOF
+`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const result = await t.tools.get("remote_sync")!.execute(
+      "id",
+      {
+        host: "h1",
+        direction: "pull",
+        local: "dest/",
+        remote: "/src",
+        dry_run: true,
+      },
+      undefined,
+      undefined,
+      t.ctx,
+    );
+    const structured = result.structuredContent as Record<string, unknown>;
+    assert.equal(structured.host, "h1");
+    assert.equal(structured.direction, "pull");
+    assert.equal(structured.ok, true);
+    assert.equal(structured.dry_run, true);
+    assert.equal(structured.files, 2);
+    assert.equal(structured.sent_bytes, 2048);
+    assert.equal(structured.received_bytes, 512);
+    assert.deepEqual(structured.changed_files, ["a.txt", "b.txt"]);
+    assert.equal(matchesSchema(t.tools.get("remote_sync")!, structured), true);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("remote_job returns structuredContent for every action", async () => {
+  const host = fakeHost();
+  const t = setup();
+  try {
+    const run = (params: Record<string, unknown>) =>
+      host.run(() =>
+        t.tools
+          .get("remote_job")!
+          .execute("id", params, undefined, undefined, t.ctx),
+      );
+    const tool = t.tools.get("remote_job")!;
+    const check = (result: { structuredContent?: unknown }, action: string) => {
+      const structured = result.structuredContent as Record<string, unknown>;
+      assert.equal(structured.action, action);
+      assert.equal(structured.ok, true);
+      assert.equal(matchesSchema(tool, structured), true);
+      return structured;
+    };
+
+    const submitted = await run({
+      action: "submit",
+      host: "h1",
+      backend: "process",
+      name: "structured",
+      input: "echo done",
+    });
+    const id = UUID.exec(submitted.content[0].text)![0];
+    const submittedRow = check(submitted, "submit");
+    assert.equal(submittedRow.id, id);
+    assert.equal(submittedRow.host, "h1");
+
+    const waited = check(
+      await run({ action: "wait", id, timeout: 30 }),
+      "wait",
+    );
+    assert.equal(waited.finished, true);
+    assert.match(waited.state as string, /^completed 0/);
+
+    const logs = check(await run({ action: "logs", id }), "logs");
+    assert.match(logs.output as string, /done/);
+    assert.equal(typeof logs.next_offset, "number");
+
+    const listed = check(await run({ action: "list" }), "list");
+    const rows = listed.jobs as Array<Record<string, unknown>>;
+    assert.equal(rows[0]!.id, id);
+    assert.equal(rows[0]!.finished, true);
+    assert.equal(rows[0]!.registered_here, true);
+
+    const forgotten = check(await run({ action: "forget", id }), "forget");
+    assert.equal(forgotten.removed, 1);
+  } finally {
+    t.cleanup();
+    host.cleanup();
+  }
+});
+
+test("/remote opens a themed overlay panel in TUI mode", async () => {
+  const t = setup();
+  try {
+    const open = async (verb: string) => {
+      let options: { overlay?: boolean } | undefined;
+      let rendered: string[] = [];
+      const ctx = {
+        ...t.ctx,
+        mode: "tui",
+        ui: {
+          ...t.ctx.ui,
+          custom: (
+            factory: (...args: unknown[]) => {
+              render(width: number): string[];
+              handleInput(data: string): void;
+            },
+            settings: { overlay?: boolean },
+          ) =>
+            new Promise<undefined>((resolve) => {
+              options = settings;
+              const component = factory(
+                { requestRender() {} },
+                {
+                  fg: (_color: string, text: string) => text,
+                  bg: (_color: string, text: string) => text,
+                  bold: (text: string) => text,
+                },
+                new KeybindingsManager(TUI_KEYBINDINGS),
+                () => resolve(undefined),
+              );
+              // The panel loads its lists before it accepts keys.
+              setTimeout(() => {
+                rendered = component
+                  .render(90)
+                  .map((line) => line.trimEnd())
+                  .filter(Boolean);
+                component.handleInput("q");
+              }, 30);
+            }),
+        },
+      };
+      await t.commands.get("remote")!.handler(verb, ctx);
+      return { options, rendered };
+    };
+
+    const jobs = await open("jobs");
+    assert.equal(jobs.options?.overlay, true);
+    // The frame adds a border, so the tabs sit on an inner line.
+    assert.ok(
+      jobs.rendered.some(
+        (line) => line.includes("Connections") && line.includes("Jobs"),
+      ),
+      jobs.rendered.join("\n"),
+    );
+    const connections = await open("list");
+    assert.ok(
+      connections.rendered.some((line) => line.includes("No connections")),
+      connections.rendered.join("\n"),
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("/remote completion offers all and the active aliases after extra spaces", () => {
+  const t = setup();
+  try {
+    mkdirSync(join(t.dir, "ctl"), { recursive: true });
+    execFileSync("python3", [
+      "-c",
+      `import socket; s=socket.socket(socket.AF_UNIX); s.bind(${JSON.stringify(join(t.dir, "ctl", "gpu1"))})`,
+    ]);
+    const values = (prefix: string) =>
+      t.commands
+        .get("remote")!
+        .getArgumentCompletions(prefix)
+        ?.map((completion) => completion.value) ?? [];
+    assert.deepEqual(values("disconnect "), [
+      "disconnect all",
+      "disconnect gpu1",
+    ]);
+    // Extra spaces must still offer the targets.
+    assert.deepEqual(values("disconnect   "), [
+      "disconnect all",
+      "disconnect gpu1",
+    ]);
+    assert.deepEqual(values("close a"), ["close all"]);
+    // Typing the verb alone still offers the verbs.
+    assert.deepEqual(values("dis"), ["disconnect", "disconnect all"]);
+  } finally {
+    t.cleanup();
   }
 });

@@ -77,7 +77,17 @@ export function buildRemoteCommand(
   const supervisor = `import base64, os, select, signal, subprocess, sys, threading, time
 payload, nonce, seconds = sys.argv[1:]
 p = subprocess.Popen(['bash', '-c', base64.b64decode(payload), 'pi-remote'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-def forward(source, target):
+# A self-pipe wakes the loop as soon as the child exits or a forward thread ends,
+# so a fast command returns at once instead of waiting for a poll interval.
+sig_r, sig_w = os.pipe()
+done_r, done_w = os.pipe()
+for fd in (sig_r, sig_w, done_r, done_w): os.set_blocking(fd, False)
+signal.set_wakeup_fd(sig_w)
+signal.signal(signal.SIGCHLD, lambda *args: None)
+# A thread that ended still reports is_alive() for a moment. Record the pipe's
+# end before the wakeup, so a fast command exits on the same pass.
+finished = [False, False]
+def forward(index, source, target):
     try:
         while block := os.read(source.fileno(), 65536):
             while block:
@@ -86,28 +96,49 @@ def forward(source, target):
         pass
     finally:
         source.close()
-streams = [threading.Thread(target=forward, args=(source, fd), daemon=True) for source, fd in [(p.stdout, 1), (p.stderr, 2)]]
+        finished[index] = True
+        try: os.write(done_w, b'.')
+        except OSError: pass
+streams = [threading.Thread(target=forward, args=(index, source, fd), daemon=True) for index, (source, fd) in enumerate([(p.stdout, 1), (p.stderr, 2)])]
 for stream in streams: stream.start()
+def drain(fd):
+    try: os.read(fd, 4096)
+    except OSError: pass
+def stop():
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        time.sleep(0.5)
+        os.killpg(p.pid, signal.SIGKILL)
+    # macOS answers EPERM, not ESRCH, when only a zombie is left in the group.
+    except (ProcessLookupError, PermissionError):
+        pass
+    print('\\n' + nonce + ' STOP', file=sys.stderr, flush=True)
 deadline = time.monotonic() + float(seconds)
+inputs = [0, sig_r, done_r]
 exited_since = None
-inputs = [0]
 while True:
+    rc = p.poll()
+    if rc is not None and exited_since is None:
+        exited_since = time.monotonic()
+    # Wake at the deadline, at the end of the detached grace period, and as a backstop
+    # for a pipe that fills with wakeup bytes before this loop drains it.
+    wait = 0.5
+    if exited_since is not None:
+        wait = max(0.0, 1.0 - (time.monotonic() - exited_since))
     remaining = deadline - time.monotonic()
-    ready = select.select(inputs, [], [], max(0, min(0.05, remaining)))[0]
-    cancel = os.read(0, 1) if ready else None
-    if cancel == b'': inputs = []
-    if remaining <= 0 or cancel:
-        try:
-            os.killpg(p.pid, signal.SIGTERM)
-            time.sleep(0.5)
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        print('\\n' + nonce + ' STOP', file=sys.stderr, flush=True)
+    ready = select.select(inputs, [], [], max(0.0, min(wait, remaining)))[0]
+    if sig_r in ready: drain(sig_r)
+    if done_r in ready: drain(done_r)
+    cancel = None
+    if 0 in ready:
+        cancel = os.read(0, 1)
+        if cancel == b'': inputs.remove(0)
+    if cancel or time.monotonic() >= deadline:
+        stop()
         sys.exit(124)
     rc = p.poll()
     if rc is not None:
-        if not any(stream.is_alive() for stream in streams):
+        if all(finished):
             sys.exit(rc if rc >= 0 else 128 - rc)
         # A background child can inherit the pipes after the main command exits.
         # Report that state instead of waiting for the deadline and calling it a timeout.
@@ -158,7 +189,11 @@ export function parseStderr(raw: string, nonce: string): ParsedStderr {
   const detachedMarker = `\n${nonce} DETACHED`;
   if (result.stderr.includes(detachedMarker)) {
     result.detached = true;
-    result.stderr = result.stderr.replace(detachedMarker, "");
+    // The supervisor always ends the marker with a newline; drop it with the marker,
+    // so the next call's cwd cannot pick up an empty trailing line.
+    result.stderr = result.stderr
+      .replace(`${detachedMarker}\n`, "")
+      .replace(detachedMarker, "");
   }
   const pidLine = new RegExp(`${nonce} PID (\\d+)\\n`);
   const pidMatch = result.stderr.match(pidLine);
@@ -166,11 +201,21 @@ export function parseStderr(raw: string, nonce: string): ParsedStderr {
     result.pid = Number(pidMatch[1]);
     result.stderr = result.stderr.replace(pidLine, "");
   }
-  const cwdStart = result.stderr.lastIndexOf(`\n${nonce} CWD `);
+  // The cwd is the rest of the marker line only. Anything a background child wrote
+  // after that line is its stderr, not part of the path.
+  const cwdMarker = `\n${nonce} CWD `;
+  const cwdStart = result.stderr.lastIndexOf(cwdMarker);
   if (cwdStart !== -1) {
-    const tail = result.stderr.slice(cwdStart + nonce.length + 6);
-    result.cwd = tail.endsWith("\n") ? tail.slice(0, -1) : tail;
-    result.stderr = result.stderr.slice(0, cwdStart);
+    const valueStart = cwdStart + cwdMarker.length;
+    const newline = result.stderr.indexOf("\n", valueStart);
+    const valueEnd = newline === -1 ? result.stderr.length : newline;
+    result.cwd = result.stderr.slice(valueStart, valueEnd);
+    const before = result.stderr.slice(0, cwdStart);
+    const after = newline === -1 ? "" : result.stderr.slice(newline + 1);
+    // The marker started on its own line; keep a line break only when the text
+    // before it did not end one, so joining the remainder cannot glue lines.
+    result.stderr =
+      before + (after && before && !before.endsWith("\n") ? "\n" : "") + after;
   }
   return result;
 }

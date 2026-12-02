@@ -4,21 +4,94 @@
 
 ### Added
 
+- `/remote`, `/remote list` and `/remote jobs` open an interactive overlay panel in
+  the TUI, with Connections and Jobs tabs, selection, disconnect, prune, log
+  preview, cancel, forget and refresh keys. The overlay draws its own border and
+  background so the chat does not show through. RPC and print modes keep the text
+  output. Argument completion after `disconnect`/`close` offers `all` and the
+  active aliases, also after extra spaces.
+- `remote`, `remote_sync` and `remote_job` declare `outputSchema`, annotations and
+  return `structuredContent`, so `codemode` scripts read exit codes, output, copy
+  stats, job rows and log offsets as fields instead of parsing text. Failed calls
+  that return `isError` keep their structured fields.
 - `remote`, `remote_sync` and `remote_job` draw their own terminal rows: the
   host, the bash-highlighted command, the last lines of output, a colored
   status line and a live `Elapsed`/`Took` timer. The expand key shows the full
   command and output. The text the model reads is unchanged.
+- Terminal rows show more at a glance: stderr is colored with a left bar, notes
+  use warning/info icons and clickable cache paths, a waiting call names its job
+  and host, a running call shows its cwd, the job list is an aligned table with
+  a colored summary, log footers and section headers are formatted, and pattern
+  matches are highlighted. `remote_sync` rows show files, bytes and rate.
+- `remote_sync` streams rsync output while it runs, spools output larger than a
+  fixed buffer to a private cache file, and passes `--info=progress2` when rsync
+  3.1 or newer supports it.
+- The footer status is colored and refreshes sockets whose master died every
+  60 s, without blocking the render path.
 
 ### Changed
 
 - The notes after `remote` output (truncation, detached streams, cleared cwd)
   now come before the final `[host: status]` line, one per line.
+- `remote_job status` for a list of jobs now reads every state in one Python
+  process per host, with one `squeue`/`sacct` pair per cluster, instead of
+  starting a shell per job. `remote_job list host=...` folds the job scan and
+  the state query into one SSH call.
+- A fast `remote` command returns as soon as its output streams end: the
+  supervisor wakes on `SIGCHLD` and on each forward thread instead of polling.
+- `remote_sync` and `remote_job transfer` export `LC_ALL=C` on the source host,
+  so the preflight error branches match on hosts with another locale.
+  `remote_job transfer` accepts any `to` value that `ssh -G` can resolve,
+  including IPv6 addresses and long FQDNs, instead of the socket-name alias
+  rules.
+- `remote_job(action="transfer")` treats rsync exit 24 (source files vanished
+  mid-run) as a completed copy, as `remote_sync` does, instead of reporting a
+  failed job and asking for a resume.
+- `remote_job forget finished=true` accepts a host to limit the check and the
+  cleanup to that host's records.
 
 ### Fixed
 
-- `remote_sync` reported a filled 4 MB output buffer as a timeout on a dry run
-  and as `exit unknown` otherwise. The status now names the buffer and says
-  whether anything may have been copied.
+- A command result that spilled to the cache file dropped the buffered tail, so
+  the model could see only the last chunk instead of the last 50 KB.
+- `remote_job transfer` put `LC_ALL=C` in front of the `ssh` in rsync's `-e`
+  string; rsync execs that string without a shell, so the hop failed. Both
+  scripts now export the locale, and the hop starts with `ssh`.
+- A failed `remote_job` call (submit, transfer, logs, cancel, forget) rendered a
+  status line and hid the real error text. Errors now show in full in the error
+  color.
+- A pull showed `sent` bytes, which are mostly protocol overhead, in the
+  `remote_sync` summary. A pull now shows `received` bytes and their rate.
+- Cached-output links used `file://~...` for `~` paths. Only absolute paths are
+  linked, through `pathToFileURL`.
+- A failed `remote` call reported the requested cwd as if it had been entered.
+  Only the wrapper's reported cwd is shown.
+- A dry run that exited non-zero for a reason other than the timeout was
+  reported as a timeout.
+- Large `remote_sync` output could be spilled twice and print two "Full output"
+  paths.
+- After stderr, a return to stdout kept the stderr styling. The preview now
+  marks `[stdout]` again, while a plain stdout call still has no labels.
+- A `squeue` call that prints known rows but exits non-zero for a mixed id list
+  lost those rows and reported `unknown`.
+- The wrapper's `DETACHED` marker took its trailing newline with it, and the
+  reported cwd stopped at the marker line, so output a background child wrote
+  afterwards no longer became part of the next call's `cd` target.
+- A job submitted with a remembered cwd that no longer exists clears the entry
+  and does not leave a local record for a process that never started. The same
+  happens when the host cannot be reached.
+- A backwards pattern scan over a log no longer rereads a window whose only
+  newline is its last byte, and an incremental read no longer splits a CRLF
+  into an extra empty line.
+- The supervisor catches `PermissionError` as well as `ProcessLookupError`
+  when a process group holds only a zombie, as on macOS.
+- `remote_job(action="submit", backend="slurm")` expands `~` in the sbatch
+  script path.
+- Closing a control socket whose master already exited removes the stale
+  socket instead of failing with `ESRCH`; `CacheFile.close()` is idempotent.
+- `remote_sync` now appears in the system prompt's Available tools section.
+- The supervisor no longer reports a plain command as detached when its output
+  threads end, which had delayed every fast command by the grace period.
 - `remote_job(action="logs")` with a `pattern` read the whole log. It now walks
   back from the end one 8 MiB window at a time and stops when it has the newest
   matching lines; a pattern that matches nothing searches at most 64 MiB and

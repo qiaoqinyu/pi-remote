@@ -148,7 +148,14 @@ export class ControlDir {
       if (pid) {
         // The control command can fail when an alias was renamed. The PID came
         // from this exact Pi-owned socket, so it is safe to terminate that master.
-        process.kill(pid, "SIGTERM");
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch (error) {
+          // The master exited between the check and the signal; the socket is what remains.
+          if ((error as NodeJS.ErrnoException)?.code !== "ESRCH") throw error;
+          this.removeSocket(alias);
+          return "stale socket removed";
+        }
         this.removeSocket(alias);
         return "master terminated";
       }

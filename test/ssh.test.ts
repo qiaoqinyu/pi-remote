@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -8,8 +12,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { ControlDir, remoteExec } from "../src/ssh.ts";
+
+// Spooled output goes under the agent dir; give this run a fresh one.
+const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-cache-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+after(() => rmSync(agentDir, { recursive: true, force: true }));
 
 async function withFakeSsh<T>(
   mode: "passthrough" | "connect-fail" | "missing-python",
@@ -159,5 +168,39 @@ test("the live preview never shows wrapper markers, including a cwd failure", as
     assert.doesNotMatch(previews.join(""), /__PI_REMOTE/);
   } finally {
     t.cleanup();
+  }
+});
+
+test("closing a socket whose master already exited removes it instead of failing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-control-gone-"));
+  const oldPath = process.env.PATH;
+  try {
+    // A real pid that has certainly exited: killing it raises ESRCH, the macOS case too.
+    const exited = spawn("sleep", ["0"]);
+    await once(exited, "close");
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "ssh"),
+      `#!/bin/bash
+if [[ "$*" == *"-O check"* ]]; then
+  printf 'Master running (pid=${exited.pid})\\n' >&2
+  exit 0
+fi
+printf 'Control socket connect: No such file or directory\\n' >&2
+exit 255
+`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const control = new ControlDir(join(dir, "ctl"));
+    control.ensure();
+    const socket = join(control.dir, "host");
+    writeFileSync(socket, "");
+    assert.equal(await control.close("host"), "stale socket removed");
+    assert.equal(existsSync(socket), false);
+  } finally {
+    process.env.PATH = oldPath;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

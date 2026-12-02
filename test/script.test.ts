@@ -92,3 +92,42 @@ test("a missing cwd reports CD_FAILED instead of a bare exit code", () => {
   assert.equal(own.code, 97);
   assert.equal(parseStderr(own.stderr, own.nonce).cwdFailed, undefined);
 });
+
+test("a detached background child does not leak into the reported cwd", () => {
+  const nonce = "__PI_REMOTE_detached__";
+  // The trap prints CWD, then a background child writes to stderr, then the supervisor
+  // reports DETACHED. Only the marker line is the cwd; the rest is stderr.
+  const parsed = parseStderr(
+    `warning\n\n${nonce} CWD /srv/work\nlate stderr\n\n${nonce} DETACHED\n`,
+    nonce,
+  );
+  assert.equal(parsed.cwd, "/srv/work");
+  assert.equal(parsed.detached, true);
+  assert.equal(parsed.stderr, "warning\nlate stderr\n");
+});
+
+test("the detached marker's trailing newline is removed with it", () => {
+  const nonce = "__PI_REMOTE_detached__";
+  // Removing only the text left a newline that the cwd pick-up kept appending.
+  const once = parseStderr(`\n${nonce} CWD /srv\n\n${nonce} DETACHED\n`, nonce);
+  assert.equal(once.cwd, "/srv");
+  assert.equal(once.stderr, "");
+  const withOutput = parseStderr(
+    `\n${nonce} CWD /srv\nlate\n\n${nonce} DETACHED\n`,
+    nonce,
+  );
+  assert.equal(withOutput.cwd, "/srv");
+  assert.equal(withOutput.stderr, "late\n");
+});
+
+test("a cwd marker without a final newline still parses, and keeps what follows", () => {
+  const nonce = "__PI_REMOTE_cwd__";
+  assert.deepEqual(parseStderr(`\n${nonce} CWD /tmp`, nonce), {
+    stderr: "",
+    cwd: "/tmp",
+  });
+  // Text written after the marker line is not part of the path.
+  const parsed = parseStderr(`\n${nonce} CWD /tmp\nafter\n`, nonce);
+  assert.equal(parsed.cwd, "/tmp");
+  assert.equal(parsed.stderr, "after\n");
+});

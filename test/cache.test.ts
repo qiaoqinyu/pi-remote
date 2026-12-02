@@ -36,6 +36,22 @@ test("pruneCache reclaims old crash orphans but preserves fresh slots and live c
   }
 });
 
+test("closing a cache file twice is safe", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-cache-close-"));
+  try {
+    const cache = new CacheFile(dir);
+    cache.write(Buffer.from("output"));
+    cache.close();
+    // A second close must not close an fd number that another file may own now.
+    cache.close();
+    cache.write(Buffer.from("ignored"));
+    assert.ok(cache.path);
+    assert.equal(readFileSync(cache.path, "utf8"), "output");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("spill files use their own bounded directory and never take a streaming slot", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-spill-test-"));
   try {

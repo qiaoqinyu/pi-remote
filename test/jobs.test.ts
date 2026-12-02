@@ -188,6 +188,11 @@ test("slurm submit stores a newline-terminated record that status can read", () 
   }
 });
 
+test("a slurm submit script path expands ~ instead of quoting it", () => {
+  const command = jobCommand(SLURM_JOB, "submit", "~/scripts/train.sbatch");
+  assert.match(command, /-- "\$HOME"'\/scripts\/train\.sbatch'/);
+});
+
 test("a slurm record written without a trailing newline still works", () => {
   // Records from before the writer fix, and hand-edited ones, may lack the newline.
   const dir = mkdtempSync(join(tmpdir(), "pi-slurm-legacy-"));
@@ -557,6 +562,42 @@ test("logs returns the newest matches of a pattern, not the oldest", async () =>
       "boom 200",
       "boom 300",
     ]);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a backwards pattern scan advances past a window with no complete line", async () => {
+  const t = processJob("true");
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    // The newest 8 MiB window holds one huge line, so its only newline is the last
+    // byte. The scan must move to the older window instead of rereading it.
+    const filler = "x".repeat(8 * 1024 * 1024 + 10);
+    writeFileSync(join(t.dir, "output.log"), `aaa\nNEEDLE\n${filler}\n`);
+    const logs = t.run("logs", { pattern: "NEEDLE", lines: 1 });
+    assert.deepEqual(body(logs), ["NEEDLE"]);
+    assert.doesNotMatch(logs, /searched only/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("an incremental read never splits a CRLF into an extra empty line", async () => {
+  const t = processJob("true");
+  try {
+    t.run("submit");
+    t.run("wait", { timeout: 30 });
+    const log = join(t.dir, "output.log");
+    // The first read sees the carriage return before its newline arrives.
+    writeFileSync(log, "one\r");
+    assert.equal(
+      t.run("logs", { offset: 0 }),
+      "[output.log: 4 bytes; next offset 0]",
+    );
+    appendFileSync(log, "\ntwo\r\n");
+    assert.deepEqual(body(t.run("logs", { offset: 0 })), ["one", "two"]);
   } finally {
     await t.cleanup();
   }
