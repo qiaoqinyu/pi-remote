@@ -31,9 +31,15 @@ const shadowed = [];
 function linkDependency(target, dependency) {
   const link = join(packageDir, "node_modules", dependency);
   mkdirSync(dirname(link), { recursive: true });
-  if (existsSync(link)) {
+  let stat;
+  try {
+    stat = lstatSync(link);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (stat) {
     // Real packages win; only refresh the symlinks owned by this development setup.
-    if (!lstatSync(link).isSymbolicLink()) {
+    if (!stat.isSymbolicLink()) {
       if (hostProvided.includes(dependency)) shadowed.push(dependency);
       return;
     }
@@ -42,7 +48,11 @@ function linkDependency(target, dependency) {
   symlinkSync(target, link, "dir");
 }
 
-if (!existsSync(versionFile)) {
+const installedVersion = existsSync(versionFile)
+  ? readFileSync(versionFile, "utf8").trim()
+  : undefined;
+
+if (!installedVersion) {
   // CI and machines without Pi: fetch the declared peer range from the registry, in a
   // directory of its own, so the links below look the same as the ones Pi provides.
   const scratch = join(packageDir, ".host-deps");
@@ -68,13 +78,17 @@ if (!existsSync(versionFile)) {
     linkDependency(target, dependency);
   }
 } else {
-  const version = readFileSync(versionFile, "utf8").trim();
-  const releaseModules = join(installRoot, "releases", version, "node_modules");
+  const releaseModules = join(
+    installRoot,
+    "releases",
+    installedVersion,
+    "node_modules",
+  );
   for (const dependency of dependencies) {
     const target = join(releaseModules, dependency);
     if (!existsSync(target))
       throw new Error(
-        `Pi ${version} does not provide ${dependency}: ${target}`,
+        `Pi ${installedVersion} does not provide ${dependency}: ${target}`,
       );
     linkDependency(target, dependency);
   }
@@ -83,6 +97,6 @@ if (!existsSync(versionFile)) {
 if (shadowed.length)
   console.warn(
     `link-deps: ${shadowed.join(", ")} ${shadowed.length === 1 ? "is" : "are"} a real directory, ` +
-      `so Pi ${existsSync(versionFile) ? readFileSync(versionFile, "utf8").trim() : "the registry"} ` +
+      `so Pi ${installedVersion ?? "the registry"} ` +
       `is not linked and tests use that copy instead.`,
   );
