@@ -163,6 +163,16 @@ export function markerLinePattern(nonce: string): RegExp {
   );
 }
 
+/** Markers printed with a leading newline so they start on their own line. */
+export function isLeadingBlankMarker(line: string, nonce: string): boolean {
+  return new RegExp(`^${nonce} (?:CWD |CD_FAILED$|STOP$|DETACHED$)`).test(line);
+}
+
+/** True once the remote host has started either the wrapper shell or its command. */
+export function hasStartedMarker(text: string, nonce: string): boolean {
+  return text.includes(`${nonce} READY\n`) || text.includes(`${nonce} PID `);
+}
+
 export interface ParsedStderr {
   stderr: string;
   pid?: number;
@@ -171,6 +181,7 @@ export interface ParsedStderr {
   cwdFailed?: boolean;
   shellStarted?: boolean;
   detached?: boolean;
+  stopAcknowledged?: boolean;
 }
 
 /** Remove the wrapper's marker lines. A missing CWD marker means the shell was replaced or killed. */
@@ -185,6 +196,13 @@ export function parseStderr(raw: string, nonce: string): ParsedStderr {
   if (result.stderr.includes(cwdFailedMarker)) {
     result.cwdFailed = true;
     result.stderr = result.stderr.replace(cwdFailedMarker, "");
+  }
+  const stopMarker = `\n${nonce} STOP`;
+  if (result.stderr.includes(stopMarker)) {
+    result.stopAcknowledged = true;
+    result.stderr = result.stderr
+      .replace(`${stopMarker}\n`, "")
+      .replace(stopMarker, "");
   }
   const detachedMarker = `\n${nonce} DETACHED`;
   if (result.stderr.includes(detachedMarker)) {

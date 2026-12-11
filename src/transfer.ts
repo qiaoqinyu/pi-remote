@@ -46,9 +46,10 @@ export interface TransferPlan {
  */
 export function resolveDestination(alias: string): Promise<Destination> {
   return new Promise((resolve, reject) => {
+    const spec = checkDestination(alias);
     execFile(
       "ssh",
-      ["-G", "--", alias],
+      ["-G", "--", spec],
       { timeout: 5000, maxBuffer: 1024 * 1024 },
       (error, stdout, stderr) => {
         if (error) {
@@ -131,7 +132,7 @@ src=${remotePath(plan.source)}
 fail() { printf 'pi-remote: %s\\n' "$1" >&2; exit 1; }
 test -e "$src" || fail "source path does not exist on $host: $src"
 command -v rsync >/dev/null 2>&1 || fail "rsync is not installed on $host"
-read -r major minor < <(rsync --version | sed -n '1s/.*version \\([0-9]*\\)\\.\\([0-9]*\\).*/\\1 \\2/p')
+read -r major minor < <(rsync --version | sed -n 's/.*version \\([0-9]*\\)\\.\\([0-9]*\\).*/\\1 \\2/p' | head -n 1)
 if ! ((\${major:-0} > 3 || (\${major:-0} == 3 && \${minor:-0} >= 1))); then
   fail "rsync on $host is \${major:-?}.\${minor:-?}; transfer needs 3.1 or newer"
 fi
@@ -220,7 +221,6 @@ const EXIT_REASONS = `case $rc in
   11) why="a file or directory could not be read or written; the rsync line above gives the cause. A full disk on the destination ends here" ;;
   20) why="rsync was stopped by a signal" ;;
   23) why="some files were not transferred; the lines above name them" ;;
-  24) why="some source files disappeared while the copy ran" ;;
   *) why="see the rsync messages above" ;;
 esac`;
 

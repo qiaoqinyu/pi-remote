@@ -111,7 +111,12 @@ export class Capture {
 
   close() {
     if (this.cache) {
-      if (this.pending.length) this.cache.write(this.pending);
+      if (
+        this.pending.length &&
+        (!this.keepLine || this.keepLine(this.pending.toString("utf8")))
+      ) {
+        this.cache.write(this.pending);
+      }
       this.pending = Buffer.alloc(0);
       this.cache.close();
     }

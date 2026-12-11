@@ -138,6 +138,15 @@ export function spillFile(text: string, dir = root()): string {
   return path;
 }
 
+/** Spill a truncated preview and return a readable fallback note if disk writes fail. */
+export function spill(text: string, dir = root()): string {
+  try {
+    return spillFile(text, dir);
+  } catch (error) {
+    return `not cached (${error instanceof Error ? error.message : String(error)})`;
+  }
+}
+
 /** Keep the newest spills. The timestamp prefix sorts the names in the order they were written. */
 function pruneSpill(store: string): void {
   const names = readdirSync(store)

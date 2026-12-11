@@ -204,3 +204,23 @@ exit 255
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("remoteExec returns immediately when the abort signal is already aborted", async () => {
+  const t = controlDir();
+  const oldPath = process.env.PATH;
+  try {
+    process.env.PATH = "";
+    const controller = new AbortController();
+    controller.abort();
+    const result = await remoteExec(t.control, "host", "echo hi", {
+      timeoutSeconds: 5,
+      signal: controller.signal,
+    });
+    assert.equal(result.aborted, true);
+    assert.equal(result.exitCode, null);
+    assert.equal(result.durationMs, 0);
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});

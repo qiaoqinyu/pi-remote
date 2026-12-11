@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   checkDestination,
   preflightCommand,
+  resolveDestination,
   transferCommand,
   type TransferPlan,
 } from "../src/transfer.ts";
@@ -51,4 +52,13 @@ test("exit 24 from rsync ends a transfer as a completed copy", () => {
     command,
     /if \(\(rc == 0\)\); then echo "\[transfer\] complete"; exit 0; fi/,
   );
+  assert.doesNotMatch(command, /\n\s*24\)/);
+});
+
+test("resolveDestination validates its argument itself and preflight parses multi-line rsync versions", async () => {
+  await assert.rejects(
+    resolveDestination("-oProxyCommand=echo"),
+    /Invalid transfer destination/,
+  );
+  assert.doesNotMatch(preflightCommand(plan), /sed -n '1s\//);
 });

@@ -6,6 +6,8 @@ import { Capture } from "./capture.ts";
 import {
   buildRemoteCommand,
   checkAlias,
+  hasStartedMarker,
+  isLeadingBlankMarker,
   markerLinePattern,
   parseStderr,
 } from "./script.ts";
@@ -136,7 +138,7 @@ export class ControlDir {
   /** Close even after the alias was removed from ssh config; remove dead sockets too. */
   async close(alias: string): Promise<string> {
     try {
-      await this.control(alias, "exit");
+      await this.exitMaster(alias);
       return "closed";
     } catch (error) {
       let pid: number | undefined;
@@ -180,12 +182,11 @@ export class ControlDir {
     return removed.filter((alias): alias is string => !!alias);
   }
 
-  /** `stop` lets running sessions finish; `exit` tears them down immediately. */
-  control(alias: string, op: "stop" | "exit"): Promise<string> {
+  private exitMaster(alias: string): Promise<string> {
     return new Promise((resolve, reject) => {
       execFile(
         "ssh",
-        ["-S", this.socketFor(alias), "-O", op, "--", alias],
+        ["-S", this.socketFor(alias), "-O", "exit", "--", alias],
         { timeout: 5000 },
         (error, _out, stderr) => {
           if (error) reject(new Error(String(stderr).trim() || error.message));
@@ -214,6 +215,22 @@ export function remoteExec(
     options.cwd,
     options.timeoutSeconds,
   );
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      cwdFailed: false,
+      connectFailed: true,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      files: [],
+      limited: false,
+      stopAcknowledged: false,
+      detached: false,
+    });
+  }
   control.ensure();
   const started = Date.now();
   return new Promise((resolve, reject) => {
@@ -242,7 +259,7 @@ export function remoteExec(
       for (const line of lines) {
         if (markerLine.test(line)) {
           if (
-            /(?: CWD | CD_FAILED$| STOP$| DETACHED$)/.test(line) &&
+            isLeadingBlankMarker(line, script.nonce) &&
             visibleLines.at(-1) === ""
           )
             visibleLines.pop();
@@ -306,19 +323,21 @@ export function remoteExec(
     child.stderr.on("data", (chunk: Buffer) => {
       capture(err, chunk);
       const text = errDecoder.write(chunk);
-      if (text) streamStderr(text);
-      if (!startedRemote) {
-        const text = markerTail + chunk.toString();
-        const parsed = parseStderr(text, script.nonce);
-        startedRemote =
-          parsed.shellStarted === true || parsed.pid !== undefined;
-        markerTail = text.slice(-128);
+      if (text) {
+        streamStderr(text);
+        if (!startedRemote) {
+          const tail = markerTail + text;
+          startedRemote = hasStartedMarker(tail, script.nonce);
+          markerTail = tail.slice(-128);
+        }
       }
     });
     child.on("error", (error) => {
       clearTimeout(timer);
       clearTimeout(cutoff);
       options.signal?.removeEventListener("abort", onAbort);
+      out.close();
+      err.close();
       reject(
         (error as NodeJS.ErrnoException).code === "ENOENT"
           ? new Error("ssh is not installed on this machine")
@@ -339,10 +358,8 @@ export function remoteExec(
         reject(captureError);
         return;
       }
-      const stopMarker = `\n${script.nonce} STOP\n`;
-      const raw = err.text;
-      const stopAcknowledged = raw.includes(stopMarker);
-      const parsed = parseStderr(raw.replace(stopMarker, ""), script.nonce);
+      const parsed = parseStderr(err.text, script.nonce);
+      const stopAcknowledged = parsed.stopAcknowledged === true;
       resolve({
         exitCode: code,
         stdout: out.text,

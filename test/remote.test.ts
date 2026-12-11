@@ -127,3 +127,21 @@ test("capture saves complete output while retaining only a bounded tail", () => 
     rmSync(dir, { recursive: true });
   }
 });
+
+test("capture filters a trailing incomplete marker line on close", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-cache-filter-"));
+  const capture = new Capture(dir, {
+    keepLine: (line) => !line.startsWith("__MARKER__"),
+  });
+  for (let i = 0; i < 2500; i++) capture.add(Buffer.from(`line-${i}\n`));
+  capture.add(Buffer.from("__MARKER__ STOP"));
+  capture.close();
+  try {
+    assert.ok(capture.file);
+    const cached = readFileSync(capture.file, "utf8");
+    assert.doesNotMatch(cached, /__MARKER__/);
+    assert.match(capture.text, /line-2499\n__MARKER__ STOP$/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
