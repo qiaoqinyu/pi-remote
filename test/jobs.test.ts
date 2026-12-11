@@ -18,8 +18,8 @@ import {
   isFinishedState,
   isTerminalState,
   jobCommand,
-  saveRecord,
-} from "../src/jobs.ts";
+} from "../src/job-scripts.ts";
+import { saveRecord } from "../src/jobs.ts";
 
 test("detached task records exit code and limits the log query", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-job-test-"));
@@ -619,6 +619,23 @@ test("saveRecord replaces a record that failed validation and keeps a copy", () 
     const kept = readdirSync(dir).filter((name) => name.includes(".invalid-"));
     assert.equal(kept.length, 1);
     assert.equal(readFileSync(join(dir, kept[0]!), "utf8"), "{not json");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saveRecord is idempotent for a valid existing record and leaves no invalid copy", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-job-record-ok-"));
+  const job = {
+    id: randomUUID(),
+    host: "test",
+    name: "example",
+    backend: "process" as const,
+  };
+  try {
+    saveRecord(dir, job);
+    saveRecord(dir, job);
+    assert.deepEqual(readdirSync(dir), [`${job.id}.json`]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

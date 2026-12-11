@@ -6,7 +6,7 @@ import {
   setCapabilities,
   stripTerminalSequences,
 } from "@earendil-works/pi-tui";
-import { jobState } from "../src/jobs.ts";
+import { jobState } from "../src/job-scripts.ts";
 import {
   jobRenderers as jobRowRenderers,
   remoteRenderers,
@@ -584,4 +584,64 @@ test("only absolute cache paths become file links", () => {
   } finally {
     resetCapabilitiesCache();
   }
+});
+
+test("expanded sync row does not duplicate cache notes and collapsed row still shows cache paths", () => {
+  const cacheNote = "[Output truncated. Full output: /tmp/sync.log]";
+  const limitNote =
+    "[Output cache limit reached. The copy itself was not stopped; narrow it with exclude if you need the full list.]";
+  const text = `a.txt\n${cacheNote}\n${limitNote}\n[rsync push gpu1: ok]`;
+  const details = {
+    host: "gpu1",
+    status: "ok",
+    limited: true,
+    notes: [cacheNote, limitNote],
+  };
+  const collapsed = renderSync(text, details, { expanded: false })
+    .map((line) => stripTerminalSequences(line))
+    .join("\n");
+  assert.match(collapsed, /Full output: \/tmp\/sync\.log/);
+
+  const expanded = renderSync(text, details, { expanded: true })
+    .map((line) => stripTerminalSequences(line))
+    .join("\n");
+  assert.equal(expanded.match(/cache limit reached/gi)?.length, 1);
+});
+
+test("jobs table aligns notes across varying time column widths", () => {
+  const lines = renderJob(
+    "ignored",
+    {
+      action: "list",
+      jobs: [
+        {
+          id: "11111111-2222-3333-4444-555555555555",
+          name: "a",
+          host: "gpu1",
+          backend: "process",
+          state: "completed 0 elapsed=5s ended=2026-01-01T00:00:05Z",
+          label: "COMPLETED",
+          kind: "completed",
+          foreign: false,
+          note: "first note",
+        },
+        {
+          id: "66666666-7777-8888-9999-aaaaaaaaaaaa",
+          name: "b",
+          host: "gpu1",
+          backend: "slurm",
+          state: "12345 RUNNING",
+          label: "RUNNING",
+          kind: "active",
+          foreign: false,
+          created: "2026-01-01T12:00:00Z",
+          note: "second note",
+        },
+      ],
+    },
+    { action: "list" },
+  ).map((line) => stripTerminalSequences(line));
+  const rowA = lines.find((line) => line.includes("# first note"))!;
+  const rowB = lines.find((line) => line.includes("# second note"))!;
+  assert.equal(rowA.indexOf("# first note"), rowB.indexOf("# second note"));
 });
