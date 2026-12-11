@@ -397,3 +397,58 @@ test("the frame redraws after a tab switch and after an async load", async () =>
   );
   assert.ok(!loaded.some((line) => line.includes("Loading")));
 });
+
+test("log preview scrolls through fetched lines and closing aborts in-flight actions", async () => {
+  const fetched = Array.from({ length: 20 }, (_, i) => `log-line-${i + 1}`);
+  let aborted = false;
+  const { panel } = setup(
+    {
+      jobs: [
+        ...JOBS,
+        {
+          id: "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+          name: "lost",
+          host: "gpu3",
+          backend: "process",
+          state: "unknown",
+          label: "UNKNOWN",
+          kind: "unknown",
+          foreign: false,
+        },
+      ],
+    },
+    {
+      logs: async (_job, signal) => {
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+        return fetched.join("\n");
+      },
+      cancel: async (_job, signal) =>
+        new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("aborted"));
+          });
+        }),
+    },
+    "jobs",
+  );
+  const jobLines = visible(panel);
+  assert.ok(jobLines.some((line) => line.includes("1 unknown")));
+  assert.ok(jobLines.some((line) => line.startsWith("› … RUNNING")));
+
+  panel.handleInput("\r");
+  await settle();
+  assert.ok(visible(panel).some((line) => line.includes("log-line-20")));
+  assert.ok(!visible(panel).some((line) => line.includes("log-line-1\b")));
+  for (let i = 0; i < 8; i++) panel.handleInput("\x1b[A");
+  const scrolled = visible(panel);
+  assert.ok(scrolled.some((line) => line.includes("log-line-1")));
+  assert.ok(scrolled.some((line) => line.includes("lines 1-12 of 20")));
+
+  panel.handleInput("\x1b");
+  panel.handleInput("c");
+  panel.handleInput("\x1b");
+  assert.equal(aborted, true);
+});

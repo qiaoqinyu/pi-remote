@@ -1,20 +1,16 @@
-import { spawn } from "node:child_process";
-import { isAbsolute, join, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { join } from "node:path";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   formatSize,
   getAgentDir,
   truncateTail,
-  type AgentToolUpdateCallback,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { StringEnum, type JsonValue } from "@earendil-works/pi-ai";
+import type { JsonValue } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { Capture } from "./capture.ts";
-import { pruneCache, spillFile } from "./cache.ts";
+import { pruneCache, spill } from "./cache.ts";
 import { registerJobs, type Job } from "./jobs.ts";
 import {
   PanelFrame,
@@ -24,26 +20,13 @@ import {
   type PanelTab,
 } from "./panel.ts";
 import {
+  previewUpdates,
   remoteRenderers,
   stopRenderTimers,
-  syncRenderers,
   type JobRow,
   type RemoteDetails,
-  type SyncDetails,
 } from "./render.ts";
-import {
-  findRsync,
-  parseRsyncStats,
-  rsyncVersion,
-  supportsInfoProgress,
-  SYNC_MODES,
-  type SyncMode,
-} from "./rsync.ts";
-import {
-  checkAlias,
-  DEFAULT_TIMEOUT_SECONDS,
-  validateTimeout,
-} from "./script.ts";
+import { checkAlias, DEFAULT_TIMEOUT_SECONDS } from "./script.ts";
 import {
   CONTROL_PERSIST,
   ControlDir,
@@ -51,13 +34,10 @@ import {
   succeeded,
   type ExecResult,
 } from "./ssh.ts";
+import { registerSync } from "./sync.ts";
 
 const CWD_ENTRY = "remote-cwd";
-const SYNC_TIMEOUT_SECONDS = 600;
 const STATUS_REFRESH_MS = 60_000;
-const PREVIEW_INTERVAL_MS = 100;
-/** After this, a copy report is longer than the transcript; the card shows a summary instead. */
-const SYNC_CHANGE_PREVIEW = 8;
 
 /** Programmatic result of `remote`, matching the shape codemode scripts read. */
 const REMOTE_OUTPUT_SCHEMA = Type.Object({
@@ -83,29 +63,6 @@ const REMOTE_OUTPUT_SCHEMA = Type.Object({
   status: Type.String(),
 });
 
-/** Programmatic result of `remote_sync`. */
-const SYNC_OUTPUT_SCHEMA = Type.Object({
-  host: Type.String(),
-  direction: Type.String(),
-  exit_code: Type.Union([Type.Number(), Type.Null()]),
-  ok: Type.Boolean(),
-  dry_run: Type.Boolean(),
-  files: Type.Optional(
-    Type.Number({ description: "Number of regular files transferred" }),
-  ),
-  sent_bytes: Type.Optional(Type.Number()),
-  received_bytes: Type.Optional(Type.Number()),
-  changed_files: Type.Optional(
-    Type.Array(Type.String(), {
-      description: "Dry run: the paths that would change",
-    }),
-  ),
-  status: Type.String(),
-  timed_out: Type.Boolean(),
-  aborted: Type.Boolean(),
-  cache_files: Type.Optional(Type.Array(Type.String())),
-});
-
 /** The `remote` fields codemode callers read, instead of parsing the text. */
 function remoteStructured(
   host: string,
@@ -126,102 +83,6 @@ function remoteStructured(
     ...(result.files.length ? { cache_files: result.files } : {}),
     status,
   };
-}
-
-/**
- * Show the newest output in the row at most ten times per second. A live progress line
- * changes far faster than a terminal can use, and every update redraws the row.
- */
-function previewUpdates<TDetails>(
-  onUpdate: AgentToolUpdateCallback<TDetails> | undefined,
-  details: () => TDetails,
-) {
-  let streamed = "";
-  let pending: string | undefined;
-  let timer: NodeJS.Timeout | undefined;
-  let last = 0;
-  const flush = () => {
-    timer = undefined;
-    if (pending === undefined) return;
-    const text = pending;
-    pending = undefined;
-    last = Date.now();
-    onUpdate?.({ content: [{ type: "text", text }], details: details() });
-  };
-  return {
-    /** The newest output shown so far, for deciding whether a label needs a line break. */
-    get text() {
-      return streamed;
-    },
-    push(text: string) {
-      streamed = (streamed + text).slice(-8192);
-      pending = streamed;
-      if (timer) return;
-      const wait = PREVIEW_INTERVAL_MS - (Date.now() - last);
-      if (wait <= 0) flush();
-      else timer = setTimeout(flush, wait);
-    },
-    /** Show the rest now; the final result carries the full text anyway. */
-    flush() {
-      if (timer) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      flush();
-    },
-  };
-}
-
-/**
- * The label that marks a change of stream in the live preview. It starts a new line
- * when the preview does not end one, so it never glues itself to the previous output.
- */
-function label(
-  last: "stdout" | "stderr" | undefined,
-  next: "stdout" | "stderr",
-  preview: string,
-): string {
-  if (last === next) return "";
-  return `${preview && !preview.endsWith("\n") ? "\n" : ""}[${next}]\n`;
-}
-
-function spill(text: string): string {
-  try {
-    return spillFile(text);
-  } catch (error) {
-    return `not cached (${error instanceof Error ? error.message : String(error)})`;
-  }
-}
-
-/**
- * rsync rewrites one progress line with carriage returns; the model reads its final
- * state instead of every intermediate percentage.
- */
-function collapseProgress(text: string): string {
-  return text
-    .split("\n")
-    .map((line) => {
-      if (!line.includes("\r")) return line;
-      return (
-        line
-          .split("\r")
-          .filter((part) => part.trim())
-          .at(-1) ?? ""
-      );
-    })
-    .join("\n");
-}
-
-/** A dry run's itemized changes: the paths, without the eleven flag characters. */
-function changedFiles(text: string): string[] {
-  const changes: string[] = [];
-  for (const line of text.split("\n")) {
-    const match = /^(?:\*deleting\s+|[<>ch.][fdLDS][^ ]*\s+)(.*\S)\s*$/.exec(
-      line,
-    );
-    if (match) changes.push(match[1]!);
-  }
-  return changes;
 }
 
 function formatResult(result: ExecResult): {
@@ -268,138 +129,6 @@ function formatResult(result: ExecResult): {
     output: truncation.content.replace(/\n$/, ""),
     notes,
     status: `${status}${cancellation}`,
-  };
-}
-
-interface RsyncRun {
-  code: number | null;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  aborted: boolean;
-  /** The output cache limit was reached; rsync itself was not stopped. */
-  limited: boolean;
-  files: string[];
-}
-
-/**
- * Run rsync with spooled output. A long file list must neither block the copy nor kill it at a
- * fixed buffer size, and the newest output should reach the row while the copy still runs.
- */
-function runRsync(
-  command: string,
-  args: string[],
-  options: {
-    timeoutSeconds: number;
-    signal?: AbortSignal;
-    onOutput?: (text: string, stream: "stdout" | "stderr") => void;
-  },
-): Promise<RsyncRun> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const out = new Capture();
-    const err = new Capture();
-    const outDecoder = new StringDecoder("utf8");
-    const errDecoder = new StringDecoder("utf8");
-    let timedOut = false;
-    let aborted = false;
-    let captureError: unknown;
-    let killTimer: NodeJS.Timeout | undefined;
-    const stop = () => {
-      child.kill("SIGTERM");
-      killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
-      killTimer.unref();
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, options.timeoutSeconds * 1000);
-    const onAbort = () => {
-      aborted = true;
-      stop();
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    if (options.signal?.aborted) onAbort();
-    const capture = (sink: Capture, chunk: Buffer) => {
-      if (captureError) return;
-      try {
-        sink.add(chunk);
-      } catch (error) {
-        captureError = error;
-        stop();
-      }
-    };
-    child.stdout.on("data", (chunk: Buffer) => {
-      capture(out, chunk);
-      const text = outDecoder.write(chunk);
-      if (text) options.onOutput?.(text, "stdout");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      capture(err, chunk);
-      const text = errDecoder.write(chunk);
-      if (text) options.onOutput?.(text, "stderr");
-    });
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      options.signal?.removeEventListener("abort", onAbort);
-      reject(
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? new Error("rsync is not installed on this machine")
-          : error,
-      );
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      options.signal?.removeEventListener("abort", onAbort);
-      out.close();
-      err.close();
-      const restOut = outDecoder.end();
-      const restErr = errDecoder.end();
-      if (restOut) options.onOutput?.(restOut, "stdout");
-      if (restErr) options.onOutput?.(restErr, "stderr");
-      if (captureError) {
-        reject(captureError);
-        return;
-      }
-      resolve({
-        code,
-        stdout: out.text,
-        stderr: err.text,
-        timedOut,
-        aborted,
-        limited: out.limited || err.limited,
-        files: [out.file, err.file].filter((path): path is string => !!path),
-      });
-    });
-  });
-}
-
-/** Resolve rsync paths without losing rsync's meaningful trailing slash or remote ~ expansion. */
-export function resolveSyncPaths(
-  host: string,
-  localPath: string,
-  remotePath: string,
-  localCwd: string,
-  remoteCwd?: string,
-): { local: string; remoteSpec: string } {
-  const resolved = isAbsolute(localPath)
-    ? localPath
-    : resolve(localCwd, localPath);
-  const local =
-    localPath.endsWith("/") && !resolved.endsWith("/")
-      ? `${resolved}/`
-      : resolved;
-  const homeRelative = remotePath === "~" || remotePath.startsWith("~/");
-  const remote =
-    homeRelative || isAbsolute(remotePath) || !remoteCwd
-      ? remotePath
-      : `${remoteCwd.replace(/\/+$/, "")}/${remotePath}`;
-  // rsync -s passes paths verbatim, and remote rsync starts in $HOME, so ~/x becomes ./x.
-  return {
-    local,
-    remoteSpec: `${host}:${homeRelative ? `.${remote.slice(1)}` : remote}`,
   };
 }
 
@@ -457,6 +186,8 @@ export function registerRemote(
     publish,
   });
 
+  registerSync(pi, control, { cwds, publish });
+
   /** The connection rows the `/remote` panel shows. */
   const connectionRows = async (): Promise<ConnectionRow[]> =>
     Promise.all(
@@ -479,8 +210,8 @@ export function registerRemote(
       }),
     );
 
-  const jobRows = async (): Promise<JobRow[]> =>
-    (await jobs.list()).details.jobs ?? [];
+  const jobRows = async (signal?: AbortSignal): Promise<JobRow[]> =>
+    (await jobs.list(signal)).details.jobs ?? [];
 
   /** A panel row as the job store addresses it. */
   const asJob = (row: JobRow): Job => ({
@@ -493,10 +224,10 @@ export function registerRemote(
   /** The interactive panel, or nothing when the caller has no terminal. */
   const openPanel = async (ctx: ExtensionContext, tab: PanelTab) => {
     const actions: PanelActions = {
-      load: async () => {
+      load: async (signal) => {
         const [connections, jobs] = await Promise.all([
           connectionRows(),
-          jobRows(),
+          jobRows(signal),
         ]);
         return { connections, jobs };
       },
@@ -523,14 +254,14 @@ export function registerRemote(
         publish(ctx);
         return removed;
       },
-      logs: async (row) => jobs.logs(asJob(row), 40),
-      cancel: async (row) => {
-        const text = await jobs.cancel(asJob(row));
+      logs: async (row, signal) => jobs.logs(asJob(row), 40, signal),
+      cancel: async (row, signal) => {
+        const text = await jobs.cancel(asJob(row), signal);
         publish(ctx);
         return text;
       },
-      forgetFinished: async () => {
-        const result = await jobs.forgetFinished();
+      forgetFinished: async (signal) => {
+        const result = await jobs.forgetFinished(signal);
         publish(ctx);
         return result.text;
       },
@@ -597,7 +328,6 @@ export function registerRemote(
       "Run a shell command on a remote SSH host with per-host persistent working directory",
     promptGuidelines: [
       "Use remote instead of running ssh through bash for any command on a host from ~/.ssh/config. Put the whole multi-line script in one remote call; no quoting for ssh is needed.",
-      "Use remote_sync instead of scp or rsync through bash to copy files to or from a remote host.",
     ],
     parameters: Type.Object({
       host: Type.String({ description: "SSH host alias from ~/.ssh/config" }),
@@ -635,21 +365,11 @@ export function registerRemote(
         content: [{ type: "text", text: "" }],
         details: { host, cwd: effectiveCwd },
       });
-      let lastStream: "stdout" | "stderr" | undefined;
       const result = await remoteExec(control, host, params.command, {
         cwd: effectiveCwd,
         timeoutSeconds: params.timeout ?? DEFAULT_TIMEOUT_SECONDS,
         signal,
-        onOutput: (chunk, stream) => {
-          // A plain stdout call has no labels; a switch marks which side is speaking,
-          // so stderr text does not stay styled after stdout resumes.
-          if (stream === "stderr" && lastStream !== "stderr")
-            progress.push(label(lastStream, "stderr", progress.text));
-          else if (stream === "stdout" && lastStream === "stderr")
-            progress.push(label(lastStream, "stdout", progress.text));
-          lastStream = stream;
-          progress.push(chunk);
-        },
+        onOutput: (chunk, stream) => progress.pushStream(chunk, stream),
       });
       progress.flush();
       let clearedCwd = false;
@@ -685,224 +405,6 @@ export function registerRemote(
         details,
         structuredContent: remoteStructured(host, result, status),
         ...(succeeded(result) ? {} : { isError: true }),
-      };
-    },
-  });
-
-  pi.registerTool({
-    name: "remote_sync",
-    label: "Remote sync",
-    description:
-      "Copy files between this machine and an SSH host with rsync over the same persistent connection. " +
-      "Never deletes files on the destination. A relative remote path is resolved against the host's remembered working directory. " +
-      "By default a destination file is replaced when its size or modification time differs. " +
-      'Copying between two remote hosts is remote_job(action="transfer"), not remote_sync.',
-    promptSnippet:
-      "Copy files to or from an SSH host with rsync over the same persistent connection",
-    parameters: Type.Object({
-      host: Type.String({ description: "SSH host alias from ~/.ssh/config" }),
-      direction: StringEnum(["push", "pull"] as const, {
-        description: "push: local to remote. pull: remote to local.",
-      }),
-      local: Type.String({
-        description:
-          "Local path, relative to the Pi working directory. A trailing / copies directory contents, as in rsync.",
-      }),
-      remote: Type.String({
-        description: "Remote path. `~` is expanded on the remote.",
-      }),
-      exclude: Type.Optional(
-        Type.Array(Type.String(), { description: "rsync --exclude patterns" }),
-      ),
-      mode: Type.Optional(
-        StringEnum(["overwrite", "new_only", "checksum"] as const, {
-          description:
-            "overwrite (default): replace files whose size or mtime differs. " +
-            "new_only: copy only files missing on the destination and leave existing ones untouched. " +
-            "checksum: compare file contents instead of size and mtime; slower, verifies every file.",
-        }),
-      ),
-      dry_run: Type.Optional(
-        Type.Boolean({
-          description:
-            "List what would be copied, one itemized line per file, without copying anything.",
-        }),
-      ),
-      timeout: Type.Optional(
-        Type.Number({
-          description: `Seconds before rsync is stopped (default ${SYNC_TIMEOUT_SECONDS}). Partial transfers can be resumed by retrying.`,
-        }),
-      ),
-    }),
-    outputSchema: SYNC_OUTPUT_SCHEMA,
-    annotations: { openWorldHint: true, destructiveHint: true },
-    ...syncRenderers,
-    async execute(_id, params, signal, onUpdate, ctx) {
-      const host = checkAlias(params.host);
-      const timeout = validateTimeout(params.timeout ?? SYNC_TIMEOUT_SECONDS);
-      const mode = (params.mode ?? "overwrite") as SyncMode;
-      if (!Object.hasOwn(SYNC_MODES, mode)) throw new Error("Invalid mode");
-      const dryRun = params.dry_run === true;
-      const excludes = params.exclude ?? [];
-      const direction: "push" | "pull" =
-        params.direction === "pull" ? "pull" : "push";
-      const progress = previewUpdates<SyncDetails>(onUpdate, () => ({
-        host,
-        direction,
-        excludes,
-        dryRun,
-      }));
-      onUpdate?.({
-        content: [{ type: "text", text: "" }],
-        details: { host, direction, excludes, dryRun },
-      });
-      const rsync = await findRsync();
-      // Progress output exists from rsync 3.1; older ones still copy, their stats arrive at the end.
-      const verbose =
-        !dryRun && supportsInfoProgress(await rsyncVersion(rsync));
-      control.ensure();
-      const { local, remoteSpec } = resolveSyncPaths(
-        host,
-        params.local,
-        params.remote,
-        ctx.cwd,
-        cwds.get(host),
-      );
-      const args = [
-        "-az",
-        ...SYNC_MODES[mode],
-        ...(dryRun ? ["-n", "--itemize-changes"] : []),
-        "--stats",
-        ...(verbose ? ["--info=progress2"] : []),
-        // rsync 3.0+: without it the remote shell would word-split every path.
-        "-s",
-        "-e",
-        ["ssh", ...control.sshOptions(host)].join(" "),
-        ...excludes.flatMap((pattern) => ["--exclude", pattern]),
-        "--",
-        ...(params.direction === "push"
-          ? [local, remoteSpec]
-          : [remoteSpec, local]),
-      ];
-      const started = Date.now();
-      let lastStream: "stdout" | "stderr" | undefined;
-      const run = await runRsync(rsync, args, {
-        timeoutSeconds: timeout,
-        signal,
-        onOutput: (chunk, stream) => {
-          if (stream === "stderr" && lastStream !== "stderr")
-            progress.push(label(lastStream, "stderr", progress.text));
-          else if (stream === "stdout" && lastStream === "stderr")
-            progress.push(label(lastStream, "stdout", progress.text));
-          lastStream = stream;
-          progress.push(chunk);
-        },
-      });
-      progress.flush();
-      publish(ctx);
-      // rsync rewrites one progress line with carriage returns; the model reads its latest state.
-      const output = collapseProgress(`${run.stdout}${run.stderr}`.trim());
-      const preview = truncateTail(output);
-      // Capture already spooled the full output; spilling again would be a second
-      // copy and a second "Full output" line.
-      const saved = run.files.length > 0;
-      const syncText =
-        preview.truncated && !saved
-          ? `${preview.content}\n[Full output: ${spill(output)}]`
-          : output;
-      // rsync 24 means some source files vanished mid-run; the rest was copied. That is
-      // normal for live directories (logs, caches), so it is not a failure of the copy.
-      const vanished = run.code === 24;
-      const status =
-        run.code === 0
-          ? dryRun
-            ? "dry run; nothing was copied"
-            : "ok"
-          : vanished
-            ? dryRun
-              ? "dry run; some source files disappeared while it ran"
-              : "exit 24: some source files disappeared while the copy ran; the rest was copied"
-            : dryRun
-              ? run.aborted
-                ? "dry run stopped; nothing was copied"
-                : run.timedOut
-                  ? `dry run timed out after ${timeout}s; nothing was copied`
-                  : `exit ${run.code ?? "unknown"}`
-              : run.aborted
-                ? "aborted; partial files kept, retry to resume"
-                : run.timedOut
-                  ? `timed out after ${timeout}s; partial files kept, retry to resume`
-                  : `exit ${run.code ?? "unknown"}`;
-      const changes = dryRun ? changedFiles(output) : [];
-      const details: SyncDetails = {
-        host,
-        exitCode: run.code,
-        timedOut: run.timedOut,
-        aborted: run.aborted,
-        limited: run.limited,
-        status,
-        direction,
-        excludes,
-        dryRun,
-        stats: {
-          ...parseRsyncStats(output),
-          durationMs: Date.now() - started,
-        },
-        ...(changes.length
-          ? {
-              changes: changes.slice(0, SYNC_CHANGE_PREVIEW),
-              changed: changes.length,
-            }
-          : {}),
-      };
-      const notes = [
-        ...(run.files.length
-          ? [`[Output truncated. Full output: ${run.files.join(", ")}]`]
-          : []),
-        ...(run.limited
-          ? [
-              "[Output cache limit reached. The copy itself was not stopped; narrow it with exclude if you need the full list.]",
-            ]
-          : []),
-      ];
-      return {
-        content: [
-          {
-            type: "text",
-            text: [
-              [syncText, ...notes].filter(Boolean).join("\n"),
-              `[rsync ${params.direction} ${host}: ${status}]`,
-            ]
-              .join("\n")
-              .trim(),
-          },
-        ],
-        details,
-        structuredContent: {
-          host,
-          direction,
-          exit_code: run.code,
-          ok: run.code === 0 || vanished,
-          dry_run: dryRun,
-          ...(details.stats?.files !== undefined
-            ? { files: details.stats.files }
-            : {}),
-          ...(details.stats?.sent !== undefined
-            ? { sent_bytes: details.stats.sent }
-            : {}),
-          ...(details.stats?.received !== undefined
-            ? { received_bytes: details.stats.received }
-            : {}),
-          ...(changes.length ? { changed_files: changes } : {}),
-          ...(details.changed !== undefined
-            ? { changed_count: details.changed }
-            : {}),
-          status,
-          timed_out: run.timedOut,
-          aborted: run.aborted,
-          ...(run.files.length ? { cache_files: run.files } : {}),
-        },
-        ...(run.code === 0 || vanished ? {} : { isError: true }),
       };
     },
   });
@@ -1001,8 +503,8 @@ export function registerRemote(
           await openPanel(ctx, "connections");
           return;
         }
-        const aliases = control.aliases();
-        if (!aliases.length) {
+        const rows = await connectionRows();
+        if (!rows.length) {
           publish(ctx);
           ctx.ui.notify(
             `No connections opened by Pi.\nControl directory: ${control.dir}`,
@@ -1010,22 +512,17 @@ export function registerRemote(
           );
           return;
         }
-        const rows = await Promise.all(
-          aliases.map(async (alias) => {
-            let state: string;
-            try {
-              const pid = await control.check(alias);
-              state = pid ? `● master pid ${pid}` : "○ stale socket";
-            } catch (error) {
-              state = `unknown: ${error instanceof Error ? error.message : String(error)}`;
-            }
-            const cwd = cwds.get(alias);
-            return `${alias}  ${state}${cwd ? `  cwd ${cwd}` : ""}`;
-          }),
-        );
+        const lines = rows.map((row) => {
+          const state = row.error
+            ? `unknown: ${row.error}`
+            : row.pid !== undefined
+              ? `● master pid ${row.pid}`
+              : "○ stale socket";
+          return `${row.host}  ${state}${row.cwd ? `  cwd ${row.cwd}` : ""}`;
+        });
         publish(ctx);
         ctx.ui.notify(
-          `${rows.join("\n")}\nIdle masters exit after ${CONTROL_PERSIST}. Use /remote disconnect <host|all> after renaming a host or to close it now. Control directory: ${control.dir}`,
+          `${lines.join("\n")}\nIdle masters exit after ${CONTROL_PERSIST}. Use /remote disconnect <host|all> after renaming a host or to close it now. Control directory: ${control.dir}`,
           "info",
         );
       } catch (error) {

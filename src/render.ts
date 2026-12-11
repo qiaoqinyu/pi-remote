@@ -10,6 +10,7 @@ import {
   highlightCode,
   truncateToVisualLines,
   type AgentToolResult,
+  type AgentToolUpdateCallback,
   type Theme,
   type ToolDefinition,
   type ToolRenderResultOptions,
@@ -86,6 +87,71 @@ const COMMAND_PREVIEW_LINES = 6;
 const COMMAND_INLINE_CHARS = 160;
 const OUTPUT_PREVIEW_LINES = 8;
 const LIST_PREVIEW_LINES = 12;
+const PREVIEW_INTERVAL_MS = 100;
+
+/**
+ * The label that marks a change of stream in the live preview. It starts a new line
+ * when the preview does not end one, so it never glues itself to the previous output.
+ */
+function streamLabel(
+  last: "stdout" | "stderr" | undefined,
+  next: "stdout" | "stderr",
+  preview: string,
+): string {
+  if (last === next) return "";
+  return `${preview && !preview.endsWith("\n") ? "\n" : ""}[${next}]\n`;
+}
+
+/**
+ * Show the newest output in the row at most ten times per second. A live progress line
+ * changes far faster than a terminal can use, and every update redraws the row.
+ */
+export function previewUpdates<TDetails>(
+  onUpdate: AgentToolUpdateCallback<TDetails> | undefined,
+  details: () => TDetails,
+) {
+  let streamed = "";
+  let lastStream: "stdout" | "stderr" | undefined;
+  let pending: string | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let last = 0;
+  const flush = () => {
+    timer = undefined;
+    if (pending === undefined) return;
+    const text = pending;
+    pending = undefined;
+    last = Date.now();
+    onUpdate?.({ content: [{ type: "text", text }], details: details() });
+  };
+  const push = (text: string) => {
+    streamed = (streamed + text).slice(-8192);
+    pending = streamed;
+    if (timer) return;
+    const wait = PREVIEW_INTERVAL_MS - (Date.now() - last);
+    if (wait <= 0) flush();
+    else timer = setTimeout(flush, wait);
+  };
+  return {
+    pushStream(chunk: string, stream: "stdout" | "stderr") {
+      // A plain stdout call has no labels; a switch marks which side is speaking,
+      // so stderr text does not stay styled after stdout resumes.
+      if (stream === "stderr" && lastStream !== "stderr")
+        push(streamLabel(lastStream, "stderr", streamed));
+      else if (stream === "stdout" && lastStream === "stderr")
+        push(streamLabel(lastStream, "stdout", streamed));
+      lastStream = stream;
+      push(chunk);
+    },
+    /** Show the rest now; the final result carries the full text anyway. */
+    flush() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      flush();
+    },
+  };
+}
 
 export interface RemoteDetails {
   host: string;
@@ -125,6 +191,8 @@ export interface SyncDetails {
   changes?: string[];
   /** Dry run: how many paths would change, which can exceed the listed ones. */
   changed?: number;
+  /** Bracketed notes appended after the sync output (cache paths, cache limit). */
+  notes?: string[];
   stats?: SyncStats;
 }
 
@@ -646,15 +714,23 @@ export const syncRenderers: Renderers<SyncArgs> = {
     const summary = syncSummary(details);
     let status = `${statusIcon(theme, ok, aborted)} ${theme.fg(ok ? "success" : "error", details.status)}`;
     if (summary) status += theme.fg("dim", ` · ${summary}`);
-    const notes: string[] = [];
     const excludes = details.excludes ?? [];
-    // The row restyles the last line, so drop only that status line, not a note after it.
+    // The row restyles the last status line and any trailing notes; drop them from body.
     const body = [...lines];
     if (body.at(-1)?.startsWith("[rsync ")) body.pop();
-    if (details.limited)
-      notes.push(
-        "[warning] The output cache limit was reached; the copy itself was not stopped.",
-      );
+    const detailNotes = details.notes ?? [];
+    if (detailNotes.length) {
+      for (let i = detailNotes.length - 1; i >= 0; i--) {
+        if (body.at(-1) === detailNotes[i]) body.pop();
+      }
+    }
+    const notes: string[] = detailNotes.length
+      ? [...detailNotes]
+      : details.limited
+        ? [
+            "[warning] The output cache limit was reached; the copy itself was not stopped.",
+          ]
+        : [];
     if (context.expanded) {
       if (excludes.length) notes.push(`excludes: ${excludes.join(", ")}`);
       return resultRows(theme, context, {
@@ -698,7 +774,7 @@ function stateCell(kind: JobState, label: string, theme: Theme): string {
 }
 
 /** Pad a styled cell to a column width, counting only visible characters. */
-function padCell(cell: string, width: number): string {
+export function padCell(cell: string, width: number): string {
   return cell + " ".repeat(Math.max(0, width - visibleWidth(cell)));
 }
 
@@ -734,33 +810,42 @@ function jobsTable(rows: JobRow[], theme: Theme, expanded: boolean): string {
     time: width("time"),
   };
   return cells
-    .map((cell) =>
-      [
+    .map((cell) => {
+      const trailing = [cell.note, cell.foreign].filter(Boolean);
+      const time = trailing.length
+        ? padCell(cell.time, widths.time)
+        : cell.time;
+      return [
         padCell(cell.id, widths.id),
         padCell(cell.state, widths.state),
         padCell(cell.name, widths.name),
         padCell(cell.host, widths.host),
-        cell.time,
-        cell.note,
-        cell.foreign,
+        time,
+        ...trailing,
       ]
         .filter((part) => part !== "")
-        .join("  "),
-    )
+        .join("  ");
+    })
     .join("\n");
 }
 
 /** One colored line under the list table: how many jobs are in each state. */
-function jobsSummary(rows: JobRow[], theme: Theme): string {
+export function jobsSummary(
+  rows: JobRow[],
+  theme: Theme,
+  showTotal = true,
+): string {
   const finished = rows.filter(
     (row) => row.kind === "completed" || row.kind === "failed",
   ).length;
   const active = rows.filter((row) => row.kind === "active").length;
   const unknown = rows.length - finished - active;
   const parts = [
-    theme.fg("muted", `${rows.length} job${rows.length === 1 ? "" : "s"}`),
-    finished ? theme.fg("success", `${finished} finished`) : "",
-    active ? theme.fg("warning", `${active} running`) : "",
+    showTotal
+      ? theme.fg("muted", `${rows.length} job${rows.length === 1 ? "" : "s"}`)
+      : "",
+    finished || !showTotal ? theme.fg("success", `${finished} finished`) : "",
+    active || !showTotal ? theme.fg("warning", `${active} running`) : "",
     unknown ? theme.fg("dim", `${unknown} unknown`) : "",
   ].filter(Boolean);
   return parts.join(theme.fg("dim", " · "));
@@ -778,7 +863,7 @@ function jobVerb(action: string): string {
 const LOG_FOOTER = /^\[(.+): (\d+) bytes; next offset (\d+)(.*)\]$/;
 
 /** One log line, with the pattern's matches marked and section headers highlighted. */
-function logLine(
+export function logLine(
   line: string,
   pattern: string | undefined,
   theme: Theme,

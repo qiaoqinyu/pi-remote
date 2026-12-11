@@ -13,7 +13,15 @@ import {
   type KeybindingsManager,
 } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { JOB_STATE_STYLES, cleanLine, jobTime, type JobRow } from "./render.ts";
+import {
+  JOB_STATE_STYLES,
+  cleanLine,
+  jobTime,
+  jobsSummary,
+  logLine,
+  padCell,
+  type JobRow,
+} from "./render.ts";
 
 export interface ConnectionRow {
   host: string;
@@ -31,16 +39,16 @@ export interface PanelData {
 
 export interface PanelActions {
   /** Both lists, for the first frame. */
-  load(): Promise<PanelData>;
-  connections(): Promise<ConnectionRow[]>;
-  jobs(): Promise<JobRow[]>;
-  disconnect(host: string): Promise<string>;
-  disconnectAll(): Promise<string[]>;
+  load(signal?: AbortSignal): Promise<PanelData>;
+  connections(signal?: AbortSignal): Promise<ConnectionRow[]>;
+  jobs(signal?: AbortSignal): Promise<JobRow[]>;
+  disconnect(host: string, signal?: AbortSignal): Promise<string>;
+  disconnectAll(signal?: AbortSignal): Promise<string[]>;
   /** Remove sockets whose master died; returns the hosts it removed. */
-  prune(): Promise<string[]>;
-  logs(job: JobRow): Promise<string>;
-  cancel(job: JobRow): Promise<string>;
-  forgetFinished(): Promise<string>;
+  prune(signal?: AbortSignal): Promise<string[]>;
+  logs(job: JobRow, signal?: AbortSignal): Promise<string>;
+  cancel(job: JobRow, signal?: AbortSignal): Promise<string>;
+  forgetFinished(signal?: AbortSignal): Promise<string>;
 }
 
 export type PanelTab = "connections" | "jobs";
@@ -67,11 +75,6 @@ function windowStart(selected: number, total: number): number {
   return Math.min(Math.max(0, selected - half), total - LIST_ROWS);
 }
 
-/** Pad a styled cell to a column width, counting only visible characters. */
-function padCell(cell: string, width: number): string {
-  return cell + " ".repeat(Math.max(0, width - visibleWidth(cell)));
-}
-
 export class RemotePanel implements Component {
   private tab: PanelTab;
   private connections: ConnectionRow[];
@@ -79,8 +82,9 @@ export class RemotePanel implements Component {
   private readonly selected = { connections: 0, jobs: 0 };
   private message?: { text: string; level: "info" | "warning" | "error" };
   private busy?: string;
-  /** Latest log preview; Esc returns to the list. */
-  private preview?: { title: string; lines: string[] };
+  /** Latest log preview; Esc returns to the list, up/down scrolls through fetched lines. */
+  private preview?: { title: string; lines: string[]; offset: number };
+  private readonly controller = new AbortController();
   private closed = false;
   private width?: number;
   private lines?: string[];
@@ -130,11 +134,24 @@ export class RemotePanel implements Component {
 
     if (this.preview) {
       push(theme.fg("accent", theme.bold(this.preview.title)));
+      const end = Math.min(
+        this.preview.lines.length,
+        this.preview.offset + PREVIEW_ROWS,
+      );
       const visible = this.preview.lines
-        .slice(-PREVIEW_ROWS)
-        .map((line) => theme.fg("toolOutput", cleanLine(line)));
+        .slice(this.preview.offset, end)
+        .map((line) => logLine(line, undefined, theme));
       for (const line of visible) push(line);
-      push(theme.fg("muted", "esc back · q close"));
+      const scrollable = this.preview.lines.length > PREVIEW_ROWS;
+      const range = scrollable
+        ? `lines ${this.preview.offset + 1}-${end} of ${this.preview.lines.length} · `
+        : "";
+      push(
+        theme.fg(
+          "muted",
+          `${range}${scrollable ? "↑↓ scroll · " : ""}esc back · q close`,
+        ),
+      );
       return (this.lines = lines);
     }
 
@@ -228,27 +245,22 @@ export class RemotePanel implements Component {
       const cell = cells[index]!;
       const mark =
         index === this.selected.jobs ? theme.fg("accent", "› ") : "  ";
-      push(
-        [
-          mark,
-          padCell(cell.state, widths.state),
-          padCell(cell.name, widths.name),
-          padCell(cell.host, widths.host),
-          cell.time,
-          cell.note,
-        ].join("  "),
-      );
+      const time = cell.note ? padCell(cell.time, widths.time) : cell.time;
+      const columns = [
+        padCell(cell.state, widths.state),
+        padCell(cell.name, widths.name),
+        padCell(cell.host, widths.host),
+        time,
+        ...(cell.note ? [cell.note] : []),
+      ]
+        .filter((part) => part !== "")
+        .join("  ");
+      push(`${mark}${columns}`);
     }
-    const finished = this.jobs.filter(
-      (row) => row.kind === "completed" || row.kind === "failed",
-    ).length;
-    const running = this.jobs.filter((row) => row.kind === "active").length;
     push(
       theme.fg("dim", `rows ${start + 1}-${end} of ${this.jobs.length}`) +
         theme.fg("dim", " · ") +
-        theme.fg("success", `${finished} finished`) +
-        theme.fg("dim", " · ") +
-        theme.fg("warning", `${running} running`),
+        jobsSummary(this.jobs, theme, false),
     );
   }
 
@@ -266,6 +278,14 @@ export class RemotePanel implements Component {
     if (this.preview) {
       if (matchesKey(data, "q")) {
         this.close();
+        return;
+      }
+      if (this.keybindings.matches(data, "tui.select.up")) {
+        this.scrollPreview(-1);
+        return;
+      }
+      if (this.keybindings.matches(data, "tui.select.down")) {
+        this.scrollPreview(1);
         return;
       }
       if (
@@ -307,10 +327,11 @@ export class RemotePanel implements Component {
 
   private connectionKey(data: string): void {
     const row = this.connections[this.selected.connections];
+    const signal = this.controller.signal;
     if (matchesKey(data, "d") && row) {
       void this.run(`Closing ${row.host}…`, async () => {
-        const text = await this.actions.disconnect(row.host);
-        this.connections = await this.actions.connections();
+        const text = await this.actions.disconnect(row.host, signal);
+        this.connections = await this.actions.connections(signal);
         this.clampSelection();
         return `${row.host}: ${text}`;
       });
@@ -318,8 +339,8 @@ export class RemotePanel implements Component {
     }
     if (matchesKey(data, "shift+d")) {
       void this.run("Closing every connection…", async () => {
-        const text = await this.actions.disconnectAll();
-        this.connections = await this.actions.connections();
+        const text = await this.actions.disconnectAll(signal);
+        this.connections = await this.actions.connections(signal);
         this.clampSelection();
         return text.join("\n") || "No connections to close.";
       });
@@ -327,8 +348,8 @@ export class RemotePanel implements Component {
     }
     if (matchesKey(data, "r")) {
       void this.run("Refreshing connections…", async () => {
-        const removed = await this.actions.prune();
-        this.connections = await this.actions.connections();
+        const removed = await this.actions.prune(signal);
+        this.connections = await this.actions.connections(signal);
         this.clampSelection();
         return removed.length
           ? `Removed stale sockets: ${removed.join(", ")}`
@@ -339,12 +360,15 @@ export class RemotePanel implements Component {
 
   private jobKey(data: string): void {
     const row = this.jobs[this.selected.jobs];
+    const signal = this.controller.signal;
     if (this.keybindings.matches(data, "tui.select.confirm") && row) {
       void this.run(`Reading logs of "${row.name}"…`, async () => {
-        const text = await this.actions.logs(row);
+        const text = await this.actions.logs(row, signal);
+        const lines = text.split("\n");
         this.preview = {
           title: `"${cleanLine(row.name)}" @${row.host} · logs`,
-          lines: text.split("\n"),
+          lines,
+          offset: Math.max(0, lines.length - PREVIEW_ROWS),
         };
         return undefined;
       });
@@ -360,8 +384,8 @@ export class RemotePanel implements Component {
         return;
       }
       void this.run(`Cancelling "${row.name}"…`, async () => {
-        const text = await this.actions.cancel(row);
-        this.jobs = await this.actions.jobs();
+        const text = await this.actions.cancel(row, signal);
+        this.jobs = await this.actions.jobs(signal);
         this.clampSelection();
         return text;
       });
@@ -369,8 +393,8 @@ export class RemotePanel implements Component {
     }
     if (matchesKey(data, "f")) {
       void this.run("Forgetting finished jobs…", async () => {
-        const text = await this.actions.forgetFinished();
-        this.jobs = await this.actions.jobs();
+        const text = await this.actions.forgetFinished(signal);
+        this.jobs = await this.actions.jobs(signal);
         this.clampSelection();
         return text;
       });
@@ -378,7 +402,7 @@ export class RemotePanel implements Component {
     }
     if (matchesKey(data, "r")) {
       void this.run("Refreshing jobs…", async () => {
-        this.jobs = await this.actions.jobs();
+        this.jobs = await this.actions.jobs(signal);
         this.clampSelection();
         return "Refreshed.";
       });
@@ -409,13 +433,26 @@ export class RemotePanel implements Component {
   }
 
   private async reload(): Promise<void> {
+    const signal = this.controller.signal;
     await this.run("Loading connections and jobs…", async () => {
-      const data = await this.actions.load();
+      const data = await this.actions.load(signal);
       this.connections = data.connections;
       this.jobs = data.jobs;
       this.clampSelection();
       return undefined;
     });
+  }
+
+  private scrollPreview(direction: 1 | -1): void {
+    if (!this.preview) return;
+    const maxOffset = Math.max(0, this.preview.lines.length - PREVIEW_ROWS);
+    const next = Math.min(
+      maxOffset,
+      Math.max(0, this.preview.offset + direction),
+    );
+    if (next === this.preview.offset) return;
+    this.preview.offset = next;
+    this.changed();
   }
 
   /** With two tabs, every switch key goes to the other one. */
@@ -457,6 +494,7 @@ export class RemotePanel implements Component {
   private close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.controller.abort();
     this.done(undefined);
   }
 }

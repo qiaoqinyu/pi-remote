@@ -17,7 +17,8 @@ import { randomUUID } from "node:crypto";
 import test, { after } from "node:test";
 import { KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { Check } from "typebox/schema";
-import { registerRemote, resolveSyncPaths } from "../src/extension.ts";
+import { registerRemote } from "../src/extension.ts";
+import { resolveSyncPaths } from "../src/sync.ts";
 
 // Output cache slots live under the agent dir. Keep this run's spooled files in a
 // directory of their own, so a full real cache cannot make a spool test fail.
@@ -28,7 +29,8 @@ after(() => rmSync(agentDir, { recursive: true, force: true }));
 interface Tool {
   name: string;
   promptSnippet?: string;
-  outputSchema?: unknown;
+  promptGuidelines?: string[];
+  outputSchema?: { properties?: Record<string, unknown> };
   annotations?: unknown;
   parameters: { required?: string[] };
   execute: (...args: unknown[]) => Promise<{
@@ -301,6 +303,55 @@ test("remote_sync spools output larger than any fixed buffer instead of killing 
     assert.match(
       result.content[0].text,
       /\[rsync push h1: dry run; nothing was copied\]/,
+    );
+  } finally {
+    process.env.PATH = oldPath;
+    t.cleanup();
+  }
+});
+
+test("remote_sync bounds returned lines even when Capture already spooled the stream", async () => {
+  const t = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const bin = join(t.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "rsync"),
+      `#!/bin/sh\n${RSYNC_VERSION_STUB}\nexec python3 -c 'import sys; sys.stdout.write("".join(f">f+++++++++ f{i:04d}\\n" for i in range(5000)))'\n`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${bin}:${oldPath}`;
+    const result = await t.tools.get("remote_sync")!.execute(
+      "id",
+      {
+        host: "h1",
+        direction: "push",
+        local: "source",
+        remote: "/tmp/dest",
+        dry_run: true,
+      },
+      undefined,
+      undefined,
+      t.ctx,
+    );
+    assert.equal(result.isError, undefined);
+    const lines = result.content[0].text.split("\n");
+    // 2000 preview lines + 1 cache note + 1 status line; never all 5000 lines.
+    assert.ok(
+      lines.length <= 2005,
+      `expected <= 2005 lines, got ${lines.length}`,
+    );
+    assert.match(result.content[0].text, /Output truncated\. Full output: \//);
+    assert.ok(
+      t.tools
+        .get("remote_sync")!
+        .promptGuidelines?.some((g) => g.includes("remote_sync")),
+    );
+    assert.ok(
+      !t.tools
+        .get("remote")!
+        .promptGuidelines?.some((g) => g.includes("remote_sync")),
     );
   } finally {
     process.env.PATH = oldPath;
@@ -2046,7 +2097,11 @@ EOF
     assert.equal(structured.sent_bytes, 2048);
     assert.equal(structured.received_bytes, 512);
     assert.deepEqual(structured.changed_files, ["a.txt", "b.txt"]);
-    assert.equal(matchesSchema(t.tools.get("remote_sync")!, structured), true);
+    const tool = t.tools.get("remote_sync")!;
+    assert.equal(matchesSchema(tool, structured), true);
+    const declared = new Set(Object.keys(tool.outputSchema?.properties ?? {}));
+    for (const key of Object.keys(structured))
+      assert.ok(declared.has(key), `undeclared structuredContent key: ${key}`);
   } finally {
     process.env.PATH = oldPath;
     t.cleanup();
